@@ -20,6 +20,7 @@ import queue
 import time
 import uuid
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, cast
+from urllib.parse import urlsplit, urlunsplit
 
 from packaging import version
 
@@ -37,6 +38,28 @@ from ..llm_family import LLMFamilyV2, LLMSpecV1
 from ..utils import ChatModelMixin, normalize_response_format
 
 logger = logging.getLogger(__name__)
+
+
+def _owned_native_stream(
+    iterator: Iterator, task: concurrent.futures.Future
+) -> Iterator:
+    """Retain a native slot until its callback worker has actually finished."""
+
+    def owned():
+        try:
+            yield None  # Establish cleanup even before the first client read.
+            yield from iterator
+        finally:
+            try:
+                close = getattr(iterator, "close", None)
+                if close is not None:
+                    close()
+            finally:
+                task.result()
+
+    result = owned()
+    next(result)
+    return result
 
 
 def _schema_to_grammar(schema: Dict[str, Any]) -> Optional[str]:
@@ -194,6 +217,11 @@ def _annotate_stop_sequence(
 class XllamaCppModel(LLM, ChatModelMixin):
     allow_batch = True
     support_draft_model = True
+
+    def get_request_priority_capacity(
+        self, generate_config: Optional[Dict] = None
+    ) -> int:
+        return self._request_priority_capacity
 
     def __init__(
         self,
@@ -483,11 +511,40 @@ class XllamaCppModel(LLM, ChatModelMixin):
                     )
 
             self._llm = Server(params)
+            callback_workers = max(10, n_threads)
+            self._request_priority_capacity = max(
+                1, min(params.n_parallel, callback_workers)
+            )
             self._executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=max(10, n_threads)
+                max_workers=callback_workers
             )
         except AssertionError:
             raise RuntimeError(f"Load model {self.model_family.model_name} failed")
+
+    def get_runtime_context_length(self) -> Optional[int]:
+        import requests
+
+        from ..context_length import normalize_runtime_positive_int
+
+        address = getattr(self._llm, "listening_address", None)
+        if not address:
+            return None
+        url = urlsplit(address)
+        # The server may listen on all interfaces; query its loopback address.
+        if url.hostname in {"0.0.0.0", "::"}:
+            host = "[::1]" if url.hostname == "::" else "127.0.0.1"
+            url = url._replace(netloc=f"{host}:{url.port}")
+        config = self._llamacpp_model_config
+        prefix = config.get("api_prefix", "").strip("/")
+        url = url._replace(path=f"/{prefix}/props" if prefix else "/props")
+        keys = config.get("api_keys") or []
+        headers = {"Authorization": f"Bearer {keys[0]}"} if keys else {}
+        with requests.get(urlunsplit(url), headers=headers, timeout=2) as response:
+            response.raise_for_status()
+            settings = response.json().get("default_generation_settings", {})
+            # This is the resolved per-slot value, including engine rounding;
+            # the launch-time n_ctx is the total pool across parallel slots.
+            return normalize_runtime_positive_int(settings.get("n_ctx"))
 
     def generate(
         self, prompt: str, generate_config: Optional[dict] = None
@@ -536,7 +593,7 @@ class XllamaCppModel(LLM, ChatModelMixin):
             q.put(_Done)
 
         assert self._executor
-        self._executor.submit(_handle_completion)
+        native_task = self._executor.submit(_handle_completion)
 
         if stream:
             matched_stop_sequence = None
@@ -552,9 +609,10 @@ class XllamaCppModel(LLM, ChatModelMixin):
                         )
                     yield r
 
-            return _to_iterator()
+            return _owned_native_stream(_to_iterator(), native_task)
         else:
             r = q.get()
+            native_task.result()
             if type(r) is _Error:
                 raise Exception(_error_message(r.msg))
             if isinstance(r, dict):
@@ -680,7 +738,7 @@ class XllamaCppModel(LLM, ChatModelMixin):
             q.put(_Done)
 
         assert self._executor
-        self._executor.submit(_handle_chat_completion)
+        native_task = self._executor.submit(_handle_chat_completion)
 
         if stream:
             matched_stop_sequence = None
@@ -712,11 +770,13 @@ class XllamaCppModel(LLM, ChatModelMixin):
                         )
                     yield r
 
-            return self._to_chat_completion_chunks(
-                _to_iterator(), self.reasoning_parser
+            return _owned_native_stream(
+                self._to_chat_completion_chunks(_to_iterator(), self.reasoning_parser),
+                native_task,
             )
         else:
             r = q.get()
+            native_task.result()
             if type(r) is _Error:
                 raise Exception(_error_message(r.msg))
             if isinstance(r, dict):

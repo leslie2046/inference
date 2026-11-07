@@ -836,6 +836,12 @@ const en = {
     launchProgress: 'Launch Progress',
     overallProgress: 'Overall progress',
     noReplicaStatus: 'Waiting for replica status...',
+    launchWaiting: 'Deploying model, waiting for replicas to be ready',
+    launchElapsed: 'Waited {{seconds}} seconds',
+    launchWaitHint:
+      'Model preparation, downloading, and loading may take several minutes. Please wait.',
+    launchCanceling: 'Canceling deployment, please wait…',
+    launchFinishing: 'Model is ready, finishing deployment…',
     stagePreparing: 'Preparing deployment...',
     stageDownloading: 'Downloading model files...',
     stageWaitingDependencies: 'Waiting to prepare model dependencies...',
@@ -951,6 +957,11 @@ const en = {
       modelUid: 'Model UID',
       modelName: 'Model Name',
       virtual: 'Virtual',
+      registeredContextLength: 'Registered context length (reference)',
+      runtimeContextLength: 'Loaded context length (tokens)',
+      unknownContextLength: 'Unknown',
+      runtimeContextDescription:
+        'Total input and output limit. Uses the smallest replica limit; unknown if any replica cannot report it.',
       contextLength: 'Context Length',
       replica: 'Replicas',
       address: 'Address',
@@ -1249,6 +1260,20 @@ const en = {
     addReplicaEnginePlaceholder: 'No engine information available',
     addReplicaSuccess: '{{count}} replica(s) added successfully',
     addReplicaFailed: 'Failed to add replica',
+    addReplicaState_pending: 'Waiting for replicas to load',
+    addReplicaState_succeeded: 'Replica addition completed',
+    addReplicaState_failed: 'Replica addition failed',
+    addReplicaState_unknown: 'Result needs verification',
+    addReplicaUnknown:
+      'Connection lost or gateway timed out. Verify the current replicas before submitting again.',
+    addReplicaElapsed: 'Waited {{seconds}} seconds',
+    addReplicaWaitHint:
+      'Loading can take several minutes. Closing this page does not cancel the server operation.',
+    addReplicaWaitingCount: '{{count}} requested replica(s) have not appeared yet.',
+    addReplicaRefreshFailed: 'Status refresh failed; retaining the last snapshot and retrying.',
+    addReplicaSuccessRefreshFailed:
+      'Replicas were added successfully, but status refresh failed. Refresh to view the final state.',
+    addReplicaAcknowledge: 'I have verified the result; stop tracking',
     addReplicaLoading: 'Adding replica...',
     addReplicaWorkerLabel: 'Worker',
     addReplicaGpuIdxLabel: 'GPU Index',
@@ -1256,6 +1281,19 @@ const en = {
     addReplicaUidLabel: 'Replica Alias',
     addReplicaUidPlaceholder: 'Optional, hidden if empty',
     addReplicaAutoWorker: 'Auto (default)',
+    addReplicaSimplePlacement: 'Automatic Scheduling',
+    addReplicaPlacementHint:
+      'GPU indexes belong to each Worker; different Workers may use the same indexes. Leave blank for automatic allocation on that Worker. Specify indexes when a particular GPU count is required.',
+    addReplicaRow: 'New replica {{row}}',
+    addReplicaRowError_count:
+      'The number of placement rows must match the positive number of new replicas.',
+    addReplicaRowError_worker: 'New replica {{row}}: select an available Worker.',
+    addReplicaRowError_gpu:
+      'New replica {{row}}: enter comma-separated non-negative integer GPU indexes.',
+    addReplicaRowError_duplicateGpu:
+      'New replica {{row}}: GPU indexes must not repeat within a row.',
+    addReplicaRowError_duplicateAlias:
+      'New replica {{row}}: this replica alias is already used in this batch.',
     addReplicaWorkerHint:
       'Each selected Worker receives at least one replica. Additional replicas reuse them in selection order.',
     addReplicaWorkerRequired: 'Select a worker before specifying GPU indexes.',
@@ -2050,6 +2088,7 @@ const en = {
       fri: 'Fri',
       sat: 'Sat',
     },
+    close: 'Close',
     cancel: 'Cancel',
     confirm: 'Confirm',
     update: 'Update',

@@ -823,6 +823,12 @@ const ja = {
     launchProgress: '起動状況',
     overallProgress: '全体の進捗',
     noReplicaStatus: 'レプリカの状態を待っています...',
+    launchWaiting: 'モデルをデプロイ中、レプリカの準備完了を待っています',
+    launchElapsed: '{{seconds}} 秒待機中',
+    launchWaitHint:
+      'モデルの準備、ダウンロード、読み込みには数分かかる場合があります。しばらくお待ちください。',
+    launchCanceling: 'デプロイをキャンセルしています。しばらくお待ちください…',
+    launchFinishing: 'モデルの準備ができました。デプロイの最終処理を行っています…',
     stagePreparing: 'デプロイを準備しています...',
     stageDownloading: 'モデルファイルをダウンロードしています...',
     stageWaitingDependencies: 'モデルの依存パッケージの準備を待っています...',
@@ -938,6 +944,11 @@ const ja = {
       modelUid: 'モデル UID',
       modelName: 'モデル名',
       virtual: '仮想モデル',
+      registeredContextLength: '登録済みコンテキスト長（参考）',
+      runtimeContextLength: 'ロード済みコンテキスト長（トークン）',
+      unknownContextLength: '不明',
+      runtimeContextDescription:
+        '入力と出力の合計上限。レプリカの最小値を使用し、報告できないレプリカがある場合は不明と表示します。',
       contextLength: 'コンテキスト長',
       replica: 'レプリカ数',
       address: 'アドレス',
@@ -1068,6 +1079,20 @@ const ja = {
     addReplicaEnginePlaceholder: '利用可能なモデルエンジン情報がありません',
     addReplicaSuccess: '{{count}} 個のレプリカを追加しました',
     addReplicaFailed: 'レプリカの追加に失敗しました',
+    addReplicaState_pending: 'レプリカの読み込みを待機中',
+    addReplicaState_succeeded: 'レプリカの追加が完了しました',
+    addReplicaState_failed: 'レプリカの追加に失敗しました',
+    addReplicaState_unknown: '結果の確認が必要です',
+    addReplicaUnknown:
+      '接続が切れたか、ゲートウェイがタイムアウトしました。再送信前に現在のレプリカを確認してください。',
+    addReplicaElapsed: '{{seconds}} 秒待機中',
+    addReplicaWaitHint:
+      '読み込みには数分かかる場合があります。ページを閉じてもサーバーの追加処理は取り消されません。',
+    addReplicaWaitingCount: '要求したレプリカのうち {{count}} 個がまだ表示されていません。',
+    addReplicaRefreshFailed: '状態の取得に失敗しました。前回の状態を保持して再試行します。',
+    addReplicaSuccessRefreshFailed:
+      'レプリカの追加は完了しましたが、状態の更新に失敗しました。再読み込みして最終状態を確認してください。',
+    addReplicaAcknowledge: '結果を確認しました。追跡を終了',
     addReplicaLoading: 'レプリカ追加中...',
     addReplicaWorkerLabel: 'ワーカー',
     addReplicaGpuIdxLabel: 'GPU インデックス',
@@ -1075,6 +1100,18 @@ const ja = {
     addReplicaUidLabel: 'レプリカエイリアス',
     addReplicaUidPlaceholder: '任意、空の場合は表示しません',
     addReplicaAutoWorker: '自動（デフォルト）',
+    addReplicaSimplePlacement: '自動スケジューリング',
+    addReplicaPlacementHint:
+      'GPU 番号は Worker ごとに独立しており、異なる Worker では同じ番号を使用できます。空欄の場合は選択した Worker が自動割り当てします。GPU 数を指定する場合はインデックスを入力してください。',
+    addReplicaRow: '追加レプリカ {{row}}',
+    addReplicaRowError_count: '配置行数を正の整数の追加レプリカ数と一致させてください。',
+    addReplicaRowError_worker: '追加レプリカ {{row}}: 利用可能な Worker を選択してください。',
+    addReplicaRowError_gpu:
+      '追加レプリカ {{row}}: 非負整数の GPU インデックスをカンマ区切りで入力してください。',
+    addReplicaRowError_duplicateGpu:
+      '追加レプリカ {{row}}: 同じ行で GPU インデックスを重複させないでください。',
+    addReplicaRowError_duplicateAlias:
+      '追加レプリカ {{row}}: この別名は今回の追加レプリカで既に使用されています。',
     addReplicaWorkerHint:
       '選択した各ワーカーに少なくとも1つのレプリカを割り当て、追加分は選択順に繰り返します。',
     addReplicaWorkerRequired: 'GPU インデックスを指定する前に Worker を選択してください。',
@@ -1863,6 +1900,7 @@ const ja = {
       fri: '金',
       sat: '土',
     },
+    close: '閉じる',
     cancel: 'キャンセル',
     confirm: '確認',
     update: '更新',

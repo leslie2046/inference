@@ -52,10 +52,20 @@ class LLM(abc.ABC):
     supports_cache_salt = False
     allow_batch = False
     supports_tool_controls = False
+    supports_native_request_priority = False
+    supports_request_priority_fallback = True
+    # Opt in only when coroutine cancellation waits for native request cleanup.
+    _cancel_async_request_on_abort = False
     # whether the engine can run speculative decoding with a paired drafter
     support_draft_model = False
     # whether the engine can load a GGUF quantization uploaded as split files
     support_split_gguf = True
+
+    def get_request_priority_capacity(
+        self, generate_config: Optional[Dict] = None
+    ) -> int:
+        """Total admission capacity, or a request's execution-path limit."""
+        return 1
 
     def __init__(
         self,
@@ -77,6 +87,33 @@ class LLM(abc.ABC):
             raise ValueError(f"Unrecognized positional arguments: {args}")
         if kwargs:
             raise ValueError(f"Unrecognized keyword arguments: {kwargs}")
+
+    def get_runtime_context_length(self) -> Optional[int]:
+        """Return the loaded adapter's input-plus-output limit, if known."""
+        from .context_length import normalize_runtime_positive_int
+
+        length = normalize_runtime_positive_int(getattr(self, "_context_length", None))
+        if length is not None:
+            return length
+        # Some multimodal Transformers loaders bypass the text loader which
+        # populates _context_length. Inspect their loaded config, without the
+        # config utility's historical 2048-token default.
+        config = getattr(getattr(self, "_model", None), "config", None)
+        if config is None:
+            return None
+        explicit = normalize_runtime_positive_int(
+            getattr(self, "_pytorch_model_config", {}).get("context_length")
+        )
+        if explicit is not None:
+            return explicit
+        from .utils import _collect_context_length_candidates
+
+        candidates = [
+            value
+            for raw in _collect_context_length_candidates(config, ("text_config",))
+            if (value := normalize_runtime_positive_int(raw)) is not None
+        ]
+        return max(candidates) if candidates else None
 
     def count_tokens(
         self, messages: List[Dict], generate_config: Optional[Dict] = None
@@ -670,6 +707,10 @@ def create_llm_model_instance(
             llm_family.model_specs[0].quantization,
         )
     logger.debug(f"Launching {model_uid} with {llm_cls.__name__}")
+
+    validate_launch = getattr(llm_cls, "validate_launch", None)
+    if callable(validate_launch):
+        validate_launch(llm_family)
 
     multimodal_projector = kwargs.get("multimodal_projector")
     if not model_path:
