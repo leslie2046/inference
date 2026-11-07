@@ -1015,6 +1015,25 @@ class MLXModel(LLM, ChatModelMixin):
             generate_config["max_tokens"] = max_tokens  # type: ignore
         return generate_config
 
+    def prepare_reasoning_request(self, config: Dict) -> Dict:
+        config = super().prepare_reasoning_request(config)
+        if config.get("_mlx_thinking_budget") is not None:
+            if getattr(self, "_xavier", None) is not None:
+                raise NotImplementedError(
+                    "MLX Xavier models do not support thinking budgets"
+                )
+            if (
+                isinstance(self, MLXVisionModel)
+                and "logits_processors"
+                not in inspect.signature(
+                    _ensure_mlx_vlm_thread_local_stream().generate_step
+                ).parameters
+            ):
+                raise NotImplementedError(
+                    "Installed mlx-vlm does not support thinking budgets"
+                )
+        return config
+
     def prepare_anthropic_request(
         self, messages: List[Dict], config: Dict
     ) -> Dict[str, Any]:
@@ -1106,6 +1125,10 @@ class MLXModel(LLM, ChatModelMixin):
         return prompt
 
     def _apply_thinking_budget(self, config: Dict) -> None:
+        if (config.get("_pd_kv_transfer_params") or {}).get("do_remote_decode"):
+            # Prefill uses the same prompt but generates only a handoff token.
+            config.pop("_mlx_thinking_budget", None)
+            return
         context = (
             self._get_chat_template_kwargs_from_generate_config(
                 config, self.reasoning_parser
@@ -1113,11 +1136,7 @@ class MLXModel(LLM, ChatModelMixin):
             or {}
         )
         budget = context.get("thinking_budget")
-        if (
-            not context.get("_anthropic_request")
-            or budget is None
-            or not context.get("enable_thinking")
-        ):
+        if budget is None or not context.get("enable_thinking"):
             return
         parser = self.reasoning_parser
         if parser is None or not (
@@ -2073,6 +2092,10 @@ class MLXModel(LLM, ChatModelMixin):
                     if stopping:
                         executor.shutdown(wait=False)
 
+    def supports_agent_cache_lifecycle(self) -> bool:
+        cache = getattr(self, "_xavier", None)
+        return cache is not None and cache.role is None
+
     async def async_generate(
         self,
         prompt: Union[str, Dict[str, Any]],
@@ -2162,6 +2185,17 @@ class MLXModel(LLM, ChatModelMixin):
             if not isinstance(prompt, str):
                 raise ValueError("MLX Xavier requires a text prompt")
             tokens = self._tokenizer.encode(prompt)
+            from ..xavier.cache_lifecycle import CACHE_SESSION_ARG, bind_cache_session
+
+            cache_session = cast(Dict[str, Any], generate_config).pop(
+                CACHE_SESSION_ARG, None
+            )
+            if self.supports_agent_cache_lifecycle() and cache_session is not None:
+                await bind_cache_session(
+                    xavier.config,
+                    cache_session,
+                    xavier.keys(tokens[:-1], generate_config.get("cache_salt")),
+                )
             # Claim/copy/release the lease before returning a lazy stream. Even
             # an unconsumed or disconnected response cannot strand the handoff.
             xavier_inputs = dict(

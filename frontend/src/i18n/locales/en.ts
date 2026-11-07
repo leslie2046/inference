@@ -798,6 +798,8 @@ const en = {
     virtualEnvConfig: 'Virtual Environments Config',
     modelVirtualEnv: 'Model Virtual Environments',
     virtualEnvPackage: 'Virtual Environment Packages',
+    virtualEnvIndexUrl: 'Package index URL (uv pip)',
+    virtualEnvExtraIndexUrls: 'Extra package indexes (uv pip)',
     virtualEnvFindLinks: 'Local Wheel Directories',
     envVariable: 'Environment Variables',
     envVariableConfig: 'Environment Variable Config',
@@ -991,6 +993,29 @@ const en = {
       chatEmpty: 'Start by sending a message or attaching media.',
       chatPlaceholder: 'Enter a message',
       additionalInputs: 'Additional inputs',
+      chatSettingsDescription: 'Adjust generation settings for this conversation.',
+      reasoningEffort: 'Reasoning effort',
+      reasoningEffortDefault: 'Model default',
+      reasoningEffortCustom: 'Custom value',
+      reasoningEffortRange: 'Reasoning intensity: {{min}}–{{max}}.',
+      reasoningEffortInvalid: 'Choose a supported reasoning level.',
+      reasoningEffortNumberInvalid: 'Enter an integer from {{min}} to {{max}}.',
+      thinkingBudget: 'Thinking token budget',
+      thinkingBudgetHint:
+        'Leave empty to use the default. Remaining output tokens are available for the answer.',
+      thinkingBudgetInvalid:
+        'Set a positive integer below the output token limit. Set the output limit first.',
+      sendMessage: 'Send message',
+      reasoningEffortLevels: {
+        none: 'Off',
+        minimal: 'Minimal',
+        low: 'Low',
+        medium: 'Medium',
+        high: 'High',
+        xhigh: 'Very high',
+        max: 'Maximum',
+        no_think: 'Off',
+      },
       maxTokensLabel: 'Max tokens (0 uses the maximum available)',
       temperature: 'Temperature',
       stream: 'Stream',
@@ -1820,6 +1845,11 @@ const en = {
     threadsUnit: 'threads',
   },
   securitySettings: {
+    ipBannedMessage:
+      'Your IP is temporarily blocked after repeated authentication failures. Contact an administrator, or sign in as an administrator and unblock it under System Management → Security Settings.',
+    keyBannedMessage:
+      'This API key is temporarily blocked for your IP. Contact an administrator to unblock it in Security Settings.',
+    banRetryAfter: 'Try again in {{seconds}} seconds.',
     pageDescription:
       'Configure failed-request rate limits and manage currently banned IPs and API keys.',
     rateLimitConfig: 'Rate Limit Policy',

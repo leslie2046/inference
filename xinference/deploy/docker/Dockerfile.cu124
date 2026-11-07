@@ -73,7 +73,18 @@ COPY xinference/__init__.py ./xinference/
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     --mount=type=cache,target=/root/.cache/uv,sharing=locked \
     touch README.md && \
-    pip install -i "$PIP_INDEX" uv && \
+    for attempt in 1 2 3; do \
+      if python3 -m pip install --index-url "$PIP_INDEX" \
+        --retries 3 --timeout 30 "uv>=0.10.9"; then \
+        break; \
+      fi; \
+      if [ "$attempt" -eq 3 ]; then \
+        echo "Failed to install uv after 3 attempts" >&2; \
+        exit 1; \
+      fi; \
+      echo "uv installation failed (attempt $attempt/3); retrying in 5 seconds" >&2; \
+      sleep 5; \
+    done && \
     XINFERENCE_SKIP_MODEL_SPEC_VALIDATION=1 NO_WEB_UI=1 \
       uv pip install --system --index-url "$PIP_INDEX" \
       --extra-index-url "$TORCH_INDEX" --index-strategy unsafe-best-match \

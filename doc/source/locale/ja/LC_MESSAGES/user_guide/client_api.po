@@ -231,3 +231,94 @@ msgstr "非ストリーミング要求では、認識されたコンテキスト
 #: ../../source/user_guide/client_api.rst
 msgid "After a streaming response starts, its HTTP status remains 200. Failures are sent in an SSE ``error`` payload. Recognized context-length and rate-limit failures retain distinct safe messages; unexpected failures use the generic message."
 msgstr "ストリーミング応答の開始後は、HTTP ステータスは 200 のままです。障害は SSE の ``error`` ペイロードで送信されます。認識されたコンテキスト長とレート制限のエラーには、それぞれ異なる安全なメッセージを返し、予期しない障害には汎用メッセージを使用します。"
+
+#: ../../source/user_guide/client_api.rst:105
+msgid "Chat replica affinity"
+msgstr "チャットレプリカのアフィニティ"
+
+#: ../../source/user_guide/client_api.rst:108
+msgid "For a model with ordinary chat replicas, send the same optional ``routing_key`` for each request in a session. Xinference prefers the last replica selected for that model, credential and key. If the replica is unavailable or at its configured request limit, Xinference tries another replica. Requests without a key use round-robin routing. The key must be a non-blank string of at most 128 characters and does not control cache isolation."
+msgstr "通常のチャットレプリカを持つモデルでは、セッション内の各リクエストに同じ任意の ``routing_key`` を指定します。Xinference は、モデル、認証情報、キーの組み合わせに対して前回選択したレプリカを優先します。レプリカが利用できない場合や設定されたリクエスト上限に達した場合は、別のレプリカを試します。キーを指定しないリクエストはラウンドロビンで振り分けます。キーは空白以外の文字を含む 128 文字以下の文字列で、キャッシュの分離には影響しません。"
+
+#: ../../source/user_guide/client_api.rst:110
+msgid "Set ``routing_key`` in ``extra_body`` with the OpenAI client or in ``generate_config`` with the Xinference client. The response from ``GET /v1/models/{model_uid}`` includes ``supports_chat_session_affinity: true`` for models that support this feature."
+msgstr "OpenAI クライアントでは ``extra_body`` に、Xinference クライアントでは ``generate_config`` に ``routing_key`` を設定します。 対応モデルでは、``GET /v1/models/{model_uid}`` のレスポンスに ``supports_chat_session_affinity: true`` が含まれます。"
+
+#: ../../source/user_guide/client_api.rst:112
+msgid ""
+"Xinference retains at most 4096 routing keys per model in a least-recently-"
+"used table shared across credentials. High key churn from one credential can"
+" evict another credential's affinity; this affects replica preference only."
+msgstr ""
+"Xinference はモデルごとに最大 4096 個のルーティングキーを、認証情報間で共有する最終使用時刻に基づく LRU "
+"テーブルに保持します。ある認証情報で多数の新しいキーを使用すると、別の認証情報のアフィニティが削除される場合があります。影響するのはレプリカの優先選択のみです。"
+
+#: ../../source/user_guide/client_api.rst
+msgid "Agent cache lifecycle"
+msgstr "エージェントのキャッシュライフサイクル"
+
+#: ../../source/user_guide/client_api.rst
+msgid "Supported Xavier adapters for vLLM hybrid models, SGLang, TRT-LLM and MLX advertise ``supports_agent_cache_lifecycle: true``. Attach ``cache_session={\"id\": \"run-1\", \"revision\": 0}`` to chat requests through the OpenAI client's ``extra_body`` or the Xinference client's ``generate_config``. Session IDs are scoped to the request credential. Cache isolation still uses ``cache_salt``."
+msgstr "vLLM ハイブリッドモデル、SGLang、TRT-LLM、MLX の対応 Xavier アダプターは ``supports_agent_cache_lifecycle: true`` を公開します。OpenAI クライアントの ``extra_body`` または Xinference クライアントの ``generate_config`` を通じて、チャットリクエストに ``cache_session={\"id\": \"run-1\", \"revision\": 0}`` を追加します。セッション ID はリクエストの認証情報ごとに分離されます。キャッシュの分離には引き続き ``cache_salt`` を使用します。"
+
+#: ../../source/user_guide/client_api.rst:103
+msgid ""
+"Send ``id``, an integer ``revision``, and ``phase`` (``waiting``, ``active``"
+" or ``finished``) to ``POST /v1/models/{model_uid}/cache_sessions``. Chat "
+"marks the session active. Older revisions and phase changes at the same "
+"revision are rejected. Increase the revision after chat before sending "
+"``waiting``. Repeating the same revision and phase refreshes the 300-second "
+"TTL. Xagent sends phase changes automatically; waits longer than five "
+"minutes require explicit refreshes."
+msgstr ""
+"``id``、整数の ``revision``、``phase``（``waiting``、``active``、``finished``）を "
+"``POST /v1/models/{model_uid}/cache_sessions`` "
+"に送信します。チャットはセッションをアクティブにします。古いリビジョンと同じリビジョンでのフェーズ変更は拒否されます。チャット後に "
+"``waiting`` を送る際はリビジョンを増やしてください。同じリビジョンとフェーズの再送信で 300 秒の TTL が更新されます。Xagent "
+"はフェーズ変更を自動送信しますが、5 分を超える待機では明示的な更新が必要です。"
+
+#: ../../source/user_guide/client_api.rst:105
+msgid "Waiting prefixes receive a soft retention preference: vLLM reorders free hybrid GPU blocks; all four adapters refresh shared CPU prefixes, and LMCache can prefetch a bounded prefix from disk. Finished or expired sessions lose this preference without deleting shared pages. Blocks remain allocatable; active requests and transfer leases keep ownership. Storage failures fall back to prefill. P/D lifecycle hints are not supported."
+msgstr "待機中のプレフィックスは優先的に保持されます。vLLM は空きハイブリッド GPU ブロックの順序を調整し、4 つのアダプターはいずれも共有 CPU プレフィックスを更新します。LMCache は上限付きでディスクからプリフェッチできます。終了または期限切れのセッションは、共有ページを削除せずに優先扱いを失います。ブロックは引き続き割り当て可能で、実行中のリクエストと転送リースは所有権を維持します。ストレージ障害時はプリフィルに戻ります。P/D のライフサイクルヒントは未対応です。"
+
+#: ../../source/user_guide/client_api.rst:101
+msgid ""
+"A single replica can use ``enable_xavier=True`` and "
+"``xavier_gpu_cache_bytes=0`` for lifecycle-aware resident prefixes. This "
+"mode requires vLLM >= 0.32 and a recurrent-hybrid model combining attention "
+"with recurrent state. Non-hybrid single-replica launches are rejected."
+msgstr ""
+"単一レプリカでも ``enable_xavier=True`` と ``xavier_gpu_cache_bytes=0`` "
+"を使用して、ライフサイクルに応じた常駐プレフィックスを利用できます。このモードには vLLM >= 0.32 と、Attention "
+"および再帰状態を組み合わせた再帰ハイブリッドモデルが必要です。非ハイブリッドモデルの単一レプリカ起動は拒否されます。"
+
+#: ../../source/user_guide/client_api.rst:107
+msgid ""
+"The registry holds at most 4096 sessions per model and 1024 per credential "
+"scope. Requests without credentials share one anonymous scope. Lifecycle IDs"
+" are independent of ``cache_salt``; use distinct session IDs for independent"
+" workflows, including workflows with different salts."
+msgstr ""
+"レジストリはモデルごとに最大 4096 セッション、認証情報のスコープごとに最大 1024 "
+"セッションを保持します。認証情報のないリクエストは単一の匿名スコープを共有します。ライフサイクル ID は ``cache_salt`` "
+"とは独立しています。異なる salt を使う場合を含め、独立したワークフローには異なるセッション ID を使用してください。"
+
+#: ../../source/user_guide/client_api.rst:114
+msgid ""
+"With vLLM, affinity uses a positive integer ``max_num_seqs`` multiplied by "
+"the number of data-parallel ranks served by the replica as an advisory "
+"capacity. External load balancing serves one rank; hybrid load balancing "
+"counts local ranks. Invalid capacity values disable this engine-specific "
+"probe. Below this capacity, requests keep affinity and can batch. If all "
+"replicas are busy, Xinference keeps the preferred replica and its normal "
+"queueing and admission behavior. This probe counts requests, so requests "
+"with ``n > 1`` may consume more sequence slots than counted. Moving to "
+"another replica may incur prefix recomputation or KV transfer; the policy "
+"does not estimate these costs or reserve capacity."
+msgstr ""
+"vLLM では、正の整数 ``max_num_seqs`` "
+"に、そのレプリカが処理するデータ並列ランク数を掛けた値を親和ルーティングの参考容量として使用します。外部負荷分散では 1 "
+"ランク、ハイブリッド負荷分散ではローカルランク数を数えます。無効な容量値では、このエンジン固有の判定を無効にします。容量未満ではリクエストは親和性を維持し、バッチ処理できます。すべてのレプリカがビジーなら、Xinference"
+" は優先レプリカと通常のキューおよび受付動作を維持します。この判定はリクエスト数を数えるため、``n > 1`` "
+"のリクエストは数えた以上のシーケンス枠を消費する場合があります。別のレプリカへの切り替えにはプレフィックスの再計算や KV "
+"転送が必要な場合がありますが、このポリシーはそのコストを推定せず、容量も予約しません。"

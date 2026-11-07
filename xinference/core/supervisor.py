@@ -16,12 +16,13 @@ import asyncio
 import functools
 import inspect
 import itertools
+import json
 import os
 import signal
 import time
 import typing
 import weakref
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from logging import getLogger
@@ -239,7 +240,7 @@ class WorkerStatus:
 @dataclass
 class ReplicaInfo:
     replica: int
-    scheduler: Iterator
+    scheduler: Iterator[int]
     replica_to_worker_refs: DefaultDict[int, List[xo.ActorRefType["WorkerActor"]]] = (
         field(default_factory=lambda: defaultdict(list))
     )
@@ -247,6 +248,11 @@ class ReplicaInfo:
     operation_lock: asyncio.Lock = field(
         default_factory=asyncio.Lock, repr=False, compare=False
     )
+    routing_keys: OrderedDict[str, int] = field(default_factory=OrderedDict)
+
+
+_MAX_ROUTING_KEYS_PER_MODEL = 4096
+_AFFINITY_CAPACITY_TIMEOUT = 1
 
 
 @dataclass
@@ -1488,6 +1494,10 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
             enable_virtual_env=payload.pop("enable_virtual_env", None),
             virtual_env_packages=payload.pop("virtual_env_packages", None),
             virtual_env_find_links=payload.pop("virtual_env_find_links", None),
+            virtual_env_index_url=payload.pop("virtual_env_index_url", None),
+            virtual_env_extra_index_urls=payload.pop(
+                "virtual_env_extra_index_urls", None
+            ),
             envs=payload.pop("envs", None),
             **payload,
         )
@@ -3279,6 +3289,8 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
         virtual_env_packages: Optional[List[str]] = None,
         envs: Optional[Dict[str, str]] = None,
         virtual_env_find_links: Optional[List[str]] = None,
+        virtual_env_index_url: Optional[str] = None,
+        virtual_env_extra_index_urls: Optional[List[str]] = None,
         **kwargs,
     ) -> str:
         n_worker = normalize_n_worker(n_worker)
@@ -3364,6 +3376,8 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
                 enable_virtual_env=enable_virtual_env,
                 virtual_env_packages=virtual_env_packages,
                 virtual_env_find_links=virtual_env_find_links,
+                virtual_env_index_url=virtual_env_index_url,
+                virtual_env_extra_index_urls=virtual_env_extra_index_urls,
                 envs=envs,
                 **kwargs,
             )
@@ -3486,9 +3500,8 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
         )
         if cache_backend != "native" and (
             not (requested_xavier or pd_enabled)
-            or replica <= 1
             or not pd_enabled
-            and (model_engine or "").lower() not in {"vllm", "sglang", "trt-llm"}
+            and (model_engine or "").lower() not in {"vllm", "sglang", "trt-llm", "mlx"}
             or model_type not in (None, "LLM")
             or not pd_enabled
             and any(
@@ -3496,13 +3509,13 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
             )
             or transport_backend != "xavier"
             or kwargs.get("xavier_gpu_cache_bytes") is not None
-            and not (pd_history and kwargs["xavier_gpu_cache_bytes"] == 0)
+            and kwargs["xavier_gpu_cache_bytes"] != 0
             or kwargs.get("xavier_cache_bytes") is not None
             and not pd_mlx_prefill
         ):
             raise ValueError(
-                "The LMCache backend requires enable_xavier with multiple ordinary "
-                "vLLM V1, SGLang or TRT-LLM replicas, or Xavier P/D roles, "
+                "The LMCache backend requires enable_xavier with ordinary "
+                "vLLM V1, SGLang, TRT-LLM or MLX replicas, or Xavier P/D roles, "
                 "and backend cpu_bytes for history instead of native cache budgets"
             )
         if pd_history and set(replica_engines) != {"mlx"}:
@@ -3520,14 +3533,6 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
             if cache_backend != "native"
             else None
         )
-        if (
-            requested_xavier
-            and not pd_enabled
-            and replica <= 1
-            and (model_engine or "").lower() in ("mlx", "sglang", "trt-llm")
-        ):
-            logger.warning("Enabling xavier when replica<=1 is meaningless.")
-            requested_xavier = False
         mlx_xavier = (
             (requested_xavier or pd_enabled)
             and transport_backend == "xavier"
@@ -3597,11 +3602,31 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
             raise ValueError(
                 "SGLang native NIXL requires one worker per replica without enable_xavier"
             )
+        enable_xavier: bool = (
+            (requested_xavier or pd_enabled)
+            and transport_backend == "xavier"
+            and model_engine is not None
+            and model_engine.lower() == "vllm"
+            and not heterogeneous_pd
+            and not heterogeneous_cache
+        )
         cache_bytes = kwargs.pop("xavier_cache_bytes", None)
+        # The byte tier transports complete engine-owned hybrid checkpoints.
+        # LMCache uses this same path instead of creating a second GPU cache.
+        if (
+            shared_cache_backend
+            and enable_xavier
+            and not pd_enabled
+            and (replica == 1 or kwargs.get("xavier_gpu_cache_bytes") == 0)
+        ):
+            cache_bytes = cache_backend_config["cpu_bytes"]
+            kwargs.setdefault("xavier_gpu_cache_bytes", 0)
+        vllm_cpu_prefix = enable_xavier and not pd_enabled and cache_bytes is not None
         mlx_prefill = host_handoff and pd_mlx_prefill
         if cache_bytes is not None and (
             not (
                 heterogeneous_cache
+                or vllm_cpu_prefix
                 or mlx_xavier
                 or mlx_prefill
                 or trt_xavier
@@ -3613,7 +3638,7 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
             or cache_bytes <= 0
         ):
             raise ValueError(
-                "xavier_cache_bytes requires MLX Xavier or SGLang/TRT-LLM shared CPU caching and a positive integer"
+                "xavier_cache_bytes requires Xavier shared CPU caching and a positive integer"
             )
         if sglang_xavier and n_worker != 1:
             raise ValueError(
@@ -3657,14 +3682,6 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
             kwargs["_xavier_cache_config"]["read_timeout"] = cache_backend_config[
                 "read_timeout"
             ]
-        enable_xavier: bool = (
-            (requested_xavier or pd_enabled)
-            and transport_backend == "xavier"
-            and model_engine is not None
-            and model_engine.lower() == "vllm"
-            and not heterogeneous_pd
-            and not heterogeneous_cache
-        )
         from ..model.llm.xavier.transport import validate_gpu_cache_budget
 
         gpu_cache_bytes = validate_gpu_cache_budget(
@@ -3686,15 +3703,22 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
                 if heterogeneous_pd
                 else f"{model_engine} Xavier GPU PD does not yet support retained GPU history"
             )
+        if vllm_cpu_prefix and gpu_cache_bytes not in (None, 0):
+            raise ValueError(
+                "vLLM hybrid CPU caching can only be combined with xavier_gpu_cache_bytes=0"
+            )
         if pd_enabled and enable_xavier and gpu_cache_bytes is None:
             gpu_cache_bytes = 256 * 1024 * 1024
         store_address = None
         store_port = None
         world_size = None
-        if enable_xavier and replica <= 1:
-            logger.warning("Enabling xavier when replica<=1 is meaningless.")
+        if enable_xavier and replica <= 1 and gpu_cache_bytes != 0:
+            logger.warning("Disabling single-replica Xavier without GPU prefix mode.")
             enable_xavier = False
-        if enable_xavier:
+        use_xavier_collective = enable_xavier and (
+            not vllm_cpu_prefix or gpu_cache_bytes == 0
+        )
+        if use_xavier_collective:
             world_size = replica + 1
 
         model_size = str(model_size_in_billions) if model_size_in_billions else ""
@@ -3727,7 +3751,7 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
             # CREATING status below. Xavier rank 0 is the coordinator and does
             # not allocate replica GPUs.
             replica_gpu_idx = target_gpu_idx
-            if replica_gpu_idx is None and not (enable_xavier and rank == 0):
+            if replica_gpu_idx is None and not (use_xavier_collective and rank == 0):
                 replica_gpu_idx = assign_replica_gpu(
                     _replica_model_uid, replica, gpu_idx
                 )
@@ -3766,9 +3790,18 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
                     "store_address": store_address,
                     "store_port": store_port,
                 }
-                if enable_xavier
+                if use_xavier_collective
                 else None
             )
+
+            if vllm_cpu_prefix:
+                cache_ref = self._xavier_cache_mapping[model_uid]
+                xavier_config = xavier_config or {}
+                xavier_config["cpu_prefix_cache"] = {
+                    "address": cache_ref.address,
+                    "uid": cache_ref.uid,
+                    "capacity_bytes": cache_bytes,
+                }
 
             if xavier_config is not None and cache_backend != "native":
                 xavier_config["cache_backend"] = {
@@ -3777,7 +3810,7 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
                     "namespace": f"{cache_namespace}-{rank}",
                 }
 
-            if enable_xavier and rank == 0:
+            if use_xavier_collective and rank == 0:
                 self._initial_model_launches[model_uid].workers[_replica_model_uid] = [
                     worker_ref
                 ]
@@ -3940,6 +3973,8 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
                     enable_virtual_env=enable_virtual_env,
                     virtual_env_packages=virtual_env_packages,
                     virtual_env_find_links=virtual_env_find_links,
+                    virtual_env_index_url=virtual_env_index_url,
+                    virtual_env_extra_index_urls=virtual_env_extra_index_urls,
                     envs=envs,
                     xavier_config=xavier_config,
                     **replica_kwargs,
@@ -3998,15 +4033,27 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
                         uid=f"xavier-history-{model_uid}",
                     )
                     self._xavier_history_mapping[model_uid] = [history]
-                if heterogeneous_cache:
+                if heterogeneous_cache or vllm_cpu_prefix:
                     from ..model.llm.xavier.backends.bytes.storage import (
                         XavierBytesCacheActor,
                     )
 
+                    cache_actor_class = XavierBytesCacheActor
+                    if shared_cache_backend:
+                        from ..model.llm.xavier.backends.bytes.history import (
+                            XavierHistoryCacheActor,
+                        )
+
+                        cache_actor_class = XavierHistoryCacheActor
+
                     cache_ref = await SupervisorActor._create_model_service_actor(
                         self,
-                        XavierBytesCacheActor,
-                        capacity_bytes=cache_bytes or 512 * 1024**2,
+                        cache_actor_class,
+                        **(
+                            {"cache_backend": shared_cache_backend}
+                            if shared_cache_backend
+                            else {"capacity_bytes": cache_bytes or 512 * 1024**2}
+                        ),
                         address=(service_address or model_service_address(self)),
                         uid=f"xavier-cache-{model_uid}",
                     )
@@ -4029,10 +4076,24 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
                             XavierBytesCacheActor,
                         )
 
+                        cache_actor_class = XavierBytesCacheActor
+                        if shared_cache_backend and not pd_enabled:
+                            from ..model.llm.xavier.backends.bytes.history import (
+                                XavierHistoryCacheActor,
+                            )
+
+                            cache_actor_class = XavierHistoryCacheActor
+
                         cache_ref = await SupervisorActor._create_model_service_actor(
                             self,
-                            XavierBytesCacheActor,
-                            capacity_bytes=cache_bytes or 512 * 1024 * 1024,
+                            cache_actor_class,
+                            **(
+                                {"cache_backend": shared_cache_backend}
+                                if shared_cache_backend and not pd_enabled
+                                else {
+                                    "capacity_bytes": cache_bytes or 512 * 1024 * 1024
+                                }
+                            ),
                             address=(service_address or model_service_address(self)),
                             uid=kwargs["_xavier_cache_config"]["uid"],
                         )
@@ -4069,7 +4130,7 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
                             uid=kwargs["_xavier_cache_config"]["uid"],
                         )
                     self._xavier_cache_mapping[model_uid] = cache_ref
-                if enable_xavier:
+                if use_xavier_collective:
                     from ..model.llm.xavier.block_tracker import BlockTracker
                     from ..model.llm.xavier.collective_manager import CollectiveManager
 
@@ -4249,7 +4310,7 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
                     target_gpu_idx,
                     target_n_gpu,
                 ) in placements:
-                    if enable_xavier and _idx == 0:
+                    if use_xavier_collective and _idx == 0:
                         """
                         Start the rank 0 model actor on the worker that holds the rank 1 replica,
                         solely for constructing the collective communication world.
@@ -4287,7 +4348,7 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
                 rank_addresses = []
 
                 # Add rank0 if it exists (Xavier case)
-                if enable_xavier:
+                if use_xavier_collective:
                     rank0_metadata = task_metadata[0]
                     worker_refs.append((rank0_metadata[0], rank0_metadata[1]))
                     rank_addresses.append(rank0_metadata[4])
@@ -4310,7 +4371,7 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
                 # For xavier, start all the vllm instances first,
                 # and then start the transfer component,
                 # because the transfer actor needs all the rank addresses used for collective communication
-                if enable_xavier:
+                if use_xavier_collective:
                     logger.debug(f"Init transfer component for xavier...")
                     collective_manager_ref = self._collective_manager_mapping[model_uid]
                     tasks = []
@@ -4461,6 +4522,8 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
         virtual_env_packages: Optional[List[str]] = None,
         envs: Optional[Dict[str, str]] = None,
         virtual_env_find_links: Optional[List[str]] = None,
+        virtual_env_index_url: Optional[str] = None,
+        virtual_env_extra_index_urls: Optional[List[str]] = None,
         **kwargs,
     ):
         n_worker = normalize_n_worker(n_worker)
@@ -4486,13 +4549,14 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
         else:
             available_workers = self._resolve_worker_addresses(worker_ip)
 
+        # Validation of n_worker, intercept if it is greater than the available workers.
+        if n_worker > len(available_workers):  # type: ignore
+            raise ValueError(
+                "n_worker cannot be larger than the number of available workers."
+            )
+
         async def _launch_model():
             nonlocal download_hub, model_type
-            # Validation of n_worker, intercept if it is greater than the available workers.
-            if n_worker > len(available_workers):
-                raise ValueError(
-                    "n_worker cannot be larger than the number of available workers."
-                )
             pending_shards: Dict[str, List[xo.ActorRefType["WorkerActor"]]] = {}
             try:
                 # Pre-check: ensure no replica uid already exists before
@@ -4574,6 +4638,8 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
                             enable_virtual_env=enable_virtual_env,
                             virtual_env_packages=virtual_env_packages,
                             virtual_env_find_links=virtual_env_find_links,
+                            virtual_env_index_url=virtual_env_index_url,
+                            virtual_env_extra_index_urls=virtual_env_extra_index_urls,
                             envs=envs,
                             shard=i_worker,
                             n_worker=n_worker,
@@ -6657,7 +6723,9 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
         self._schedule_autostart()
 
     @log_async(logger=logger)
-    async def get_model(self, model_uid: str) -> xo.ActorRefType["ModelActor"]:
+    async def get_model(
+        self, model_uid: str, routing_key: Optional[str] = None
+    ) -> xo.ActorRefType["ModelActor"]:
         if model_uid in self._pd_model_mapping:
             if model_uid not in self._pd_roles:
                 raise ModelNotReadyError(f"PD model {model_uid} is not ready")
@@ -6673,10 +6741,127 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
         if not replica_info.active_replica_ids:
             raise ValueError(f"Model not found in the model list, uid: {model_uid}")
 
-        replica_model_uid = build_replica_model_uid(
-            model_uid, next(replica_info.scheduler)
+        if routing_key is not None:
+            return await self._get_affinity_model(model_uid, replica_info, routing_key)
+        return await self._get_replica_model(model_uid, next(replica_info.scheduler))
+
+    async def _get_affinity_model(
+        self, model_uid: str, info: ReplicaInfo, routing_key: str
+    ) -> xo.ActorRefType["ModelActor"]:
+        routes = info.routing_keys
+        preferred = routes.get(routing_key)
+        if preferred is None or preferred not in info.active_replica_ids:
+            preferred = next(info.scheduler)
+            # Publish the first choice before awaiting a worker so concurrent
+            # requests for a new key start with the same replica.
+            routes[routing_key] = preferred
+        routes.move_to_end(routing_key)
+        if len(routes) > _MAX_ROUTING_KEYS_PER_MODEL:
+            routes.popitem(last=False)
+        # Consume the scheduler only when falling back, so displaced sessions
+        # spread across replicas without disturbing ordinary sticky requests.
+        candidates = itertools.chain(
+            (preferred,),
+            (
+                replica
+                for replica in itertools.islice(
+                    info.scheduler, len(info.active_replica_ids)
+                )
+                if replica != preferred
+            ),
+        )
+        busy = None
+        last_error: Optional[Exception] = None
+        preserve_route = False
+        for replica in candidates:
+            try:
+                try:
+                    model = await self._get_replica_model(model_uid, replica)
+                except Exception as exc:
+                    cause = getattr(exc, "__wrapped__", exc)
+                    if type(cause) is not Exception:
+                        raise
+                    # Retained Workers report last_error as a plain Exception.
+                    # Confirm the diagnostic, or its removal during cleanup.
+                    status = await xo.wait_for(
+                        self.get_model_status(
+                            build_replica_model_uid(model_uid, replica)
+                        ),
+                        _AFFINITY_CAPACITY_TIMEOUT,
+                    )
+                    if status is not None and (
+                        not status.last_error or status.last_error not in str(exc)
+                    ):
+                        raise
+                    logger.warning(
+                        "Skipping unavailable chat replica %s",
+                        build_replica_model_uid(model_uid, replica),
+                        exc_info=True,
+                    )
+                    last_error = exc
+                    continue
+                available = True
+                if len(info.active_replica_ids) > 1:
+                    try:
+                        available = await xo.wait_for(
+                            model.can_accept_chat_request(), _AFFINITY_CAPACITY_TIMEOUT
+                        )
+                    except asyncio.TimeoutError:
+                        # A slow probe does not establish that a live actor is
+                        # unavailable. Keep it as a fallback and retain affinity.
+                        available = False
+                        if replica == preferred:
+                            preserve_route = True
+                    except AttributeError as exc:
+                        # Supervisor upgrades retain actors from older versions.
+                        if "has no attribute 'can_accept_chat_request'" not in str(exc):
+                            raise
+            except ModelNotReadyError:
+                continue
+            except (
+                RuntimeError,
+                ValueError,
+                ConnectionError,
+                asyncio.TimeoutError,
+                xo.ActorNotExist,
+                xo.ServerClosed,
+            ) as exc:
+                logger.warning(
+                    "Skipping unavailable chat replica %s",
+                    build_replica_model_uid(model_uid, replica),
+                    exc_info=True,
+                )
+                last_error = exc
+                continue
+            if self._model_uid_to_replica_info.get(model_uid) is not info:
+                break
+            if replica not in info.active_replica_ids:
+                continue
+            if available:
+                # A concurrent request may already have moved or evicted this key.
+                if not preserve_route and routes.get(routing_key) == preferred:
+                    routes[routing_key] = replica
+                return model
+            if busy is None:
+                busy = (replica, model)
+        if (
+            busy is not None
+            and self._model_uid_to_replica_info.get(model_uid) is info
+            and busy[0] in info.active_replica_ids
+        ):
+            # Preserve the model's normal admission/error handling when every
+            # reachable replica is at its limit or reloading.
+            return busy[1]
+        if last_error is not None:
+            raise last_error
+        raise ModelNotReadyError(
+            f"Model {model_uid} has no ready replica, please retry later"
         )
 
+    async def _get_replica_model(
+        self, model_uid: str, replica_id: int
+    ) -> xo.ActorRefType["ModelActor"]:
+        replica_model_uid = build_replica_model_uid(model_uid, replica_id)
         worker_ref = self._replica_model_uid_to_worker.get(replica_model_uid, None)
         if worker_ref is None:
             # replica_info exists but worker route not yet registered —
@@ -6723,7 +6908,11 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
 
     @log_async(logger=logger)
     async def describe_model(
-        self, model_uid: str, for_recovery: bool = False
+        self,
+        model_uid: str,
+        for_recovery: bool = False,
+        *,
+        selected_replica_uid: Optional[str] = None,
     ) -> Dict[str, Any]:
         replica_info = self._model_uid_to_replica_info.get(model_uid, None)
         if for_recovery and (
@@ -6737,10 +6926,23 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
             raise ValueError(f"Model not found in the model list, uid: {model_uid}")
         if not replica_info.active_replica_ids:
             raise ValueError(f"Model not found in the model list, uid: {model_uid}")
-        # Use the first live replica to avoid consuming the scheduler.
-        replica_model_uid = build_replica_model_uid(
-            model_uid, replica_info.active_replica_ids[0]
-        )
+        if selected_replica_uid is not None and model_uid not in self._pd_model_mapping:
+            selected_model_uid, replica_id = parse_replica_model_uid(
+                selected_replica_uid
+            )
+            if (
+                selected_model_uid != model_uid
+                or replica_id not in replica_info.active_replica_ids
+            ):
+                raise ModelNotReadyError(
+                    f"Model {model_uid}'s selected replica is no longer ready"
+                )
+            replica_model_uid = selected_replica_uid
+        else:
+            # Use the first live replica to avoid consuming the scheduler.
+            replica_model_uid = build_replica_model_uid(
+                model_uid, replica_info.active_replica_ids[0]
+            )
         worker_ref = self._replica_model_uid_to_worker.get(replica_model_uid, None)
         if worker_ref is None:
             raise ModelNotReadyError(
@@ -7820,7 +8022,117 @@ class SupervisorActor(ModelReloadMixin, SupervisorHandoffMixin, xo.StatelessActo
             config = self._token_router_store.get_by_virtual_model_uid(model_uid)
             if config is not None and config.get("enabled"):
                 return self._build_token_router_model_info(config)
-        return await self.describe_model(model_uid)
+        description = await self.describe_model(model_uid)
+        if description.get("model_type") == "LLM":
+            thinking, lifecycle = await asyncio.gather(
+                self._supports_thinking_budget(model_uid),
+                self._supports_agent_cache_lifecycle(model_uid),
+            )
+            description["supports_thinking_budget"] = thinking
+            if lifecycle:
+                description["supports_agent_cache_lifecycle"] = True
+            if (
+                "chat" in description.get("model_ability", [])
+                and model_uid not in self._pd_model_mapping
+            ):
+                description["supports_chat_session_affinity"] = True
+        return description
+
+    async def _supports_agent_cache_lifecycle(self, model_uid: str) -> bool:
+        tracker = getattr(self, "_xavier_cache_mapping", {}).get(model_uid) or getattr(
+            self, "_block_tracker_mapping", {}
+        ).get(model_uid)
+        if tracker is None or model_uid in self._pd_model_mapping:
+            return False
+
+        async def probe(model):
+            return await model.supports_agent_cache_lifecycle()
+
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    tracker.get_cache_sessions([]),
+                    self._all_replicas_support(model_uid, probe, timeout=1),
+                    return_exceptions=True,
+                ),
+                timeout=1,
+            )
+            return isinstance(results[0], dict) and results[1] is True
+        except Exception:
+            logger.debug(
+                "Agent cache capabilities unavailable for %s", model_uid, exc_info=True
+            )
+            return False
+
+    async def update_cache_session(self, model_uid: str, session: dict) -> bool:
+        if not await self._supports_agent_cache_lifecycle(model_uid):
+            raise ValueError("This model does not support agent cache lifecycle hints")
+        targets = [
+            mapping[model_uid]
+            for mapping in (
+                getattr(self, "_block_tracker_mapping", {}),
+                getattr(self, "_xavier_cache_mapping", {}),
+            )
+            if model_uid in mapping
+        ]
+        results = await asyncio.gather(
+            *(target.update_cache_session(session) for target in targets)
+        )
+        return any(results)
+
+    async def _supports_thinking_budget(self, model_uid: str) -> bool:
+        async def probe(model: Any) -> bool:
+            result = await actor_call(model, "get_reasoning_capabilities")
+            if isinstance(result, (str, bytes)):
+                result = json.loads(result)
+            return (
+                isinstance(result, dict)
+                and result.get("supports_thinking_budget") is True
+            )
+
+        return await self._all_replicas_support(model_uid, probe, timeout=3)
+
+    async def _all_replicas_support(
+        self,
+        model_uid: str,
+        probe: Callable[[Any], Coroutine[Any, Any, bool]],
+        timeout: float,
+    ) -> bool:
+        async def probe_replica(replica_uid: str) -> bool:
+            worker = self._replica_model_uid_to_worker.get(replica_uid)
+            if isinstance(worker, (list, tuple)):
+                worker = worker[0] if worker else None
+            if worker is None:
+                return False
+            model = await call_worker_route(
+                self, replica_uid, worker, "get_model", model_uid=replica_uid
+            )
+            return await probe(model)
+
+        try:
+            if model_uid in self._pd_model_mapping:
+                return await asyncio.wait_for(
+                    probe(self._pd_model_mapping[model_uid]), timeout=timeout
+                )
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    *(
+                        probe_replica(uid)
+                        for uid in self._iter_active_replica_model_uids(model_uid)
+                    ),
+                    return_exceptions=True,
+                ),
+                timeout=timeout,
+            )
+            return bool(results) and all(result is True for result in results)
+        except Exception:
+            # Older/unavailable workers must not prevent the details page loading.
+            logger.debug(
+                "Model capabilities are unavailable for %s",
+                model_uid,
+                exc_info=True,
+            )
+            return False
 
     async def resolve_token_router_runtime(
         self, virtual_model_uid: str
