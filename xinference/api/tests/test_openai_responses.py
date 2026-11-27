@@ -1,7 +1,8 @@
 # CI: linux
+import asyncio
 import json
 from types import MethodType
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -15,6 +16,8 @@ from xinference.api.protocols.openai_responses import (
     responses_stream_events,
 )
 from xinference.api.restful_api import RESTfulAPI
+from xinference.core.exceptions import ModelNotReadyError
+from xinference.model.llm import BUILTIN_LLM_FAMILIES
 from xinference.model.llm.context_length import (
     CONTEXT_LENGTH_EXCEEDED_DETAIL,
     ContextLengthExceeded,
@@ -191,6 +194,40 @@ def test_json_schema_format_and_unsupported_fields():
     assert exc.value.param == "previous_response_id"
 
 
+def test_thinking_extension_reaches_chat_template_kwargs():
+    base = {"model": "m", "input": "x"}
+    # Clients that send only the standard reasoning field keep today's request.
+    plain = parse_responses_request({**base, "reasoning": {"effort": "medium"}})
+    assert "chat_template_kwargs" not in plain.chat_body
+
+    top = parse_responses_request({**base, "enable_thinking": False})
+    extra = parse_responses_request({**base, "extra_body": {"enable_thinking": False}})
+    for req in (top, extra):
+        assert req.chat_body["chat_template_kwargs"] == {
+            "enable_thinking": False,
+            "thinking": False,
+        }
+
+    merged = parse_responses_request(
+        {
+            **base,
+            "enable_thinking": True,
+            "chat_template_kwargs": {"reasoning_effort": "none", "thinking": False},
+        }
+    )
+    assert merged.chat_body["chat_template_kwargs"] == {
+        "reasoning_effort": "none",
+        "enable_thinking": True,
+        "thinking": True,
+    }
+
+    for field, value in (("enable_thinking", "no"), ("chat_template_kwargs", "{}")):
+        with pytest.raises(ResponsesProtocolError) as exc:
+            parse_responses_request({**base, field: value})
+        assert exc.value.status_code == 400
+        assert exc.value.param == field
+
+
 def test_chat_to_response_maps_reasoning_text_and_calls():
     req = parse_responses_request({"model": "m", "input": "x", "tools": CODEX_TOOLS})
     response = chat_to_response(
@@ -340,7 +377,7 @@ async def _aiter(items):
         yield item
 
 
-def _make_app(monkeypatch, model):
+def _make_app(monkeypatch, model, *, describe_model=None):
     api = RESTfulAPI.__new__(RESTfulAPI)
     api._advanced_auth_service = None
     api._uid_to_model_name = {}
@@ -349,8 +386,11 @@ def _make_app(monkeypatch, model):
         async def resolve_token_router_runtime(self, model_uid):
             return None
 
+    supervisor = FakeSupervisor()
+    supervisor.describe_model = describe_model
+
     async def get_supervisor_ref(_self):
-        return FakeSupervisor()
+        return supervisor
 
     async def fake_require_model(*args, **kwargs):
         return model
@@ -364,14 +404,15 @@ def _make_app(monkeypatch, model):
 
 
 class FakeModel:
-    uid = "m"
+    uid = b"m-rep0"
 
     def __init__(self):
         self.calls = []
         self.released = 0
+        self.abort_request = AsyncMock(return_value="DONE")
 
-    async def chat(self, messages, kwargs, raw_params=None):
-        self.calls.append((messages, kwargs))
+    async def chat(self, messages, kwargs, raw_params=None, request_id=None):
+        self.calls.append((messages, kwargs, raw_params))
         if not kwargs.get("stream"):
             return json.dumps(
                 {
@@ -393,6 +434,120 @@ class FakeModel:
 
     async def decrease_serve_count(self):
         self.released += 1
+
+
+@pytest.fixture
+def responses_effort(monkeypatch):
+    model = FakeModel()
+    describe_model = AsyncMock()
+    app = _make_app(monkeypatch, model, describe_model=describe_model)
+
+    async def post(**fields):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            return await client.post(
+                "/v1/responses", json={"model": "m", "input": "ping", **fields}
+            )
+
+    return post, model, describe_model
+
+
+def _family_description(name):
+    return next(
+        f for f in BUILTIN_LLM_FAMILIES if f.model_name == name
+    ).to_description()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "family,effort,expected",
+    [
+        ("glm-5.3", "high", "high"),
+        ("glm-5.3", "medium", "high"),
+        ("DeepSeek-V4.1-Flash", "none", "none"),
+        pytest.param("qwen3", "medium", None, id="qwen3-undeclared"),
+    ],
+)
+async def test_responses_generation_with_effort(
+    responses_effort, stream, family, effort, expected
+):
+    post, model, describe_model = responses_effort
+    describe_model.return_value = _family_description(family)
+    reasoning = {"effort": effort, "summary": "auto"}
+    response = await post(model=family, reasoning=reasoning, stream=stream)
+    assert response.status_code == 200, response.text
+    _, config, raw_params = model.calls[0]
+    for arguments in (config, raw_params):
+        if expected is None:
+            assert "chat_template_kwargs" not in arguments
+        else:
+            assert arguments["chat_template_kwargs"] == {"reasoning_effort": expected}
+        assert "reasoning_effort" not in arguments
+
+    if stream:
+        events = [
+            json.loads(line[6:])
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        assert events[-1]["type"] == "response.completed"
+        payload = events[-1]["response"]
+    else:
+        payload = response.json()
+    assert payload["reasoning"] == reasoning
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effort", ["xhigh", 3])
+async def test_responses_rejects_effort_before_generation(responses_effort, effort):
+    post, model, describe_model = responses_effort
+    describe_model.return_value = _family_description("glm-5.3")
+    response = await post(reasoning={"effort": effort}, stream=True)
+    assert response.status_code == 400, response.text
+    assert response.headers["content-type"] == "application/json"
+    assert response.json()["error"]["param"] == "reasoning.effort"
+    assert not model.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields", [{}, {"reasoning": {"effort": None}}, {"reasoning": {"summary": "auto"}}]
+)
+async def test_responses_without_effort_skips_description(responses_effort, fields):
+    post, model, describe_model = responses_effort
+    response = await post(**fields)
+    assert response.status_code == 200, response.text
+    if fields:
+        assert response.json()["reasoning"] == fields["reasoning"]
+    describe_model.assert_not_awaited()
+    _, config, raw_params = model.calls[0]
+    for arguments in (config, raw_params):
+        assert "chat_template_kwargs" not in arguments
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error,status,retry_after",
+    [
+        (ModelNotReadyError, 503, "30"),
+        (ValueError, 400, None),
+        (RuntimeError, 500, None),
+    ],
+)
+async def test_responses_effort_selected_replica_unavailable(
+    monkeypatch, responses_effort, error, status, retry_after
+):
+    post, model, describe_model = responses_effort
+    describe_model.side_effect = error("Replica description unavailable")
+    monkeypatch.setattr(RESTfulAPI, "_report_error_event", AsyncMock())
+    response = await post(reasoning={"effort": "high"}, stream=True)
+    assert response.status_code == status, response.text
+    assert response.headers.get("retry-after") == retry_after
+    assert response.json()["error"]["param"] is None
+    describe_model.assert_awaited_once_with("m", selected_replica_uid="m-rep0")
+    assert not model.calls
 
 
 @pytest.mark.asyncio
@@ -636,7 +791,7 @@ async def test_stream_closes_upstream_on_error():
 @pytest.mark.asyncio
 async def test_context_length_error_is_400_with_code(monkeypatch):
     class TooLong(FakeModel):
-        async def chat(self, messages, kwargs, raw_params=None):
+        async def chat(self, messages, kwargs, raw_params=None, request_id=None):
             raise RuntimeError("This model's maximum context length is 8 tokens")
 
     api_app = _make_app(monkeypatch, TooLong())
@@ -782,22 +937,184 @@ def test_cached_tokens_passed_through():
 
 
 @pytest.mark.asyncio
-async def test_stream_released_when_client_leaves_before_body_starts(monkeypatch):
+@pytest.mark.parametrize(
+    "phase,stall_abort",
+    [
+        ("before_body", False),
+        ("send", False),
+        ("next_item", False),
+        ("error", False),
+        ("error_payload", False),
+        ("complete", False),
+        ("late_disconnect", False),
+        ("close_failure", False),
+        ("before_body", True),
+        ("send", True),
+    ],
+)
+async def test_responses_stream_lifecycle(monkeypatch, phase, stall_abort):
     from starlette.requests import Request
+    from xoscar.api import IteratorWrapper
 
     model = FakeModel()
+    gate, reading = asyncio.Event(), asyncio.Event()
+    finalized = []
+    abort_release = asyncio.Event()
+    abort_rpc = None
+
+    if stall_abort:
+        controller_type = restful_api_module._SSERequestAbortController
+
+        def short_abort_timeout(*args, **kwargs):
+            # Shorten an existing bound without adding one on unfixed code.
+            if "abort_timeout" in kwargs:
+                assert kwargs["abort_timeout"] == 5
+                kwargs["abort_timeout"] = 0.01
+            return controller_type(*args, **kwargs)
+
+        monkeypatch.setattr(
+            restful_api_module, "_SSERequestAbortController", short_abort_timeout
+        )
+
+        async def stalled_abort(_request_id):
+            nonlocal abort_rpc
+            # A timed-out caller need not stop the RPC on the remote worker.
+            abort_rpc = asyncio.create_task(abort_release.wait())
+            await asyncio.shield(abort_rpc)
+
+        model.abort_request.side_effect = stalled_abort
+
+    async def chunks():
+        try:
+            yield {"choices": [{"delta": {"content": "pong"}}]}
+            if phase == "next_item":
+                reading.set()
+                await asyncio.Event().wait()
+            if phase == "error":
+                raise RuntimeError("stream failed")
+            if phase == "error_payload":
+                yield {"error": {"message": "stream failed"}}
+                pytest.fail("An error payload must end protocol conversion")
+            yield {
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1},
+            }
+        finally:
+            await asyncio.sleep(0)
+            finalized.append(True)
+            if phase == "close_failure":
+                raise RuntimeError("close failed")
+
+    source = chunks()
+
+    async def next_chunk(_uid):
+        return await anext(source)
+
+    async def destroy_source(_uid):
+        await asyncio.sleep(0)
+        await source.aclose()
+
+    async def release():
+        await asyncio.sleep(0)
+        model.released += 1
+
+    iterator = IteratorWrapper("stream", "unused", "m")
+    iterator._actor_ref = model
+    model.__xoscar_next__ = AsyncMock(side_effect=next_chunk)
+    model.__xoscar_destroy_generator__ = AsyncMock(side_effect=destroy_source)
+    model.decrease_serve_count = AsyncMock(side_effect=release)
+    model.chat = AsyncMock(return_value=iterator)
     app = _make_app(monkeypatch, model)
     api = next(r.endpoint.__self__ for r in app.routes if r.path == "/v1/responses")
     body = json.dumps({"model": "m", "input": "ping", "stream": True}).encode()
 
-    async def receive():
+    async def request_body():
         return {"type": "http.request", "body": body, "more_body": False}
 
     scope = {"type": "http", "method": "POST", "path": "/v1/responses"}
-    response = await api.create_response(Request({**scope, "headers": []}, receive))
-    await response.background()
-    await response.background()
-    assert model.released == 1
+    response = await api.create_response(
+        Request({**scope, "headers": [(b"x-request-id", b"external")]}, request_body)
+    )
+    sent = []
+
+    async def receive():
+        await gate.wait()
+        if phase == "next_item":
+            await reading.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.start" and phase == "before_body":
+            gate.set()
+            await asyncio.Event().wait()
+        if message["type"] == "http.response.body" and message.get("body"):
+            sent.append(message["body"])
+            if phase in {"send", "next_item", "close_failure"}:
+                gate.set()
+                if phase != "next_item":
+                    await asyncio.Event().wait()
+            if (
+                phase == "late_disconnect"
+                and b"event: response.completed" in message["body"]
+            ):
+                gate.set()
+                await asyncio.Event().wait()
+
+    response_task = asyncio.create_task(response(scope, receive, send))
+    try:
+        with patch.object(iterator, "destroy", wraps=iterator.destroy) as destroy:
+            if stall_abort:
+                # Do not cancel the response on failure: teardown unblocks the RPC.
+                await asyncio.wait([response_task], timeout=1)
+                destroy.assert_awaited_once()
+                model.decrease_serve_count.assert_awaited_once()
+                assert abort_rpc is not None and not abort_rpc.done()
+                assert not abort_release.is_set()
+                assert response_task.done()
+            await asyncio.wait_for(asyncio.shield(response_task), 5)
+            await response.background()
+            await response.background()
+            destroy.assert_awaited_once()
+            assert iterator._gc_destroy is False
+            iterator.__del__()
+            destroy.assert_awaited_once()
+        model.decrease_serve_count.assert_awaited_once()
+        assert model.released == 1
+        assert len(finalized) == (0 if phase == "before_body" else 1)
+        if phase == "before_body":
+            model.__xoscar_next__.assert_not_awaited()
+        call = model.chat.await_args
+        request_id = call.kwargs["request_id"]
+        assert request_id and request_id != "external"
+        assert "request_id" not in call.args[1]
+        assert "request_id" not in call.kwargs["raw_params"]
+        if phase in {"complete", "late_disconnect"}:
+            model.abort_request.assert_not_awaited()
+            events = [
+                json.loads(line[6:])
+                for line in b"".join(sent).decode().splitlines()
+                if line.startswith("data: ")
+            ]
+            final = events[-1]["response"]
+            assert final["status"] == "completed"
+            assert final["output"][0]["content"][0]["text"] == "pong"
+            assert final["usage"]["total_tokens"] == 4
+        else:
+            model.abort_request.assert_awaited_once_with(request_id)
+        if phase in {"error", "error_payload"}:
+            assert b"event: response.failed" in b"".join(sent)
+            assert b"event: response.completed" not in b"".join(sent)
+    finally:
+        abort_release.set()
+        await asyncio.wait_for(response_task, 5)
+        if abort_rpc is not None:
+            await abort_rpc
+        # Failed assertions must not let GC hide missing deterministic cleanup.
+        iterator._gc_destroy = False
+        try:
+            await source.aclose()
+        except RuntimeError:
+            pass
 
 
 def test_malformed_tools_and_history_items():

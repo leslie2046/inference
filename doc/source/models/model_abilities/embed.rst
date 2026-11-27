@@ -52,6 +52,10 @@ When launching an embedding model, you can pick the serving engine with the
 * ``llama.cpp``: serve GGUF-format embedding models; selected by default
   when the matched model spec is GGUF.
 
+For models that support ``dimensions`` with the ``sentence_transformers``
+engine, send a positive integer up to the model's native embedding dimension.
+Invalid values return HTTP 400 for that request.
+
 Truncating input
 -------------------
 
@@ -61,6 +65,11 @@ to cap the token length of each input before encoding:
 * unset / ``null``: no truncation.
 * a positive integer ``N``: truncate each input to at most ``N`` tokens.
 * ``-1``: truncate to the model's own maximum input length.
+
+When vLLM or llama.cpp rejects an embedding input for exceeding its context
+limit, the API returns HTTP 400 for that request. If synchronous vLLM leaves
+work queued after a rejection, the existing engine error response applies.
+Engines can still truncate inputs according to their own defaults.
 
 .. code-block:: bash
 

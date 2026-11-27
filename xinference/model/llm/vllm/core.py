@@ -69,23 +69,28 @@ from ....types import (
     CompletionUsage,
     LoRA,
 )
+from ....utils import dependency_import_guard, dependency_import_message
 from ...utils import allow_trust_remote_code
 from .. import BUILTIN_LLM_FAMILIES, LLM, LLMFamilyV2, LLMSpecV1
 from ..context_length import (
     ContextLengthExceeded,
     classify_vllm_context_error,
     normalize_runtime_positive_int,
+    normalize_vllm_context_error,
 )
 from ..core import chat_context_var, get_model_speculative_tokens_default
 from ..llm_family import PytorchLLMSpecV2, cache_model_tokenizer_and_config
 from ..media import materialize_messages_media, media_workspace, validate_messages_media
+from ..reasoning_controls import has_reasoning_controls
 from ..tool_controls import (
     convert_forced_completion,
+    is_deepseek_v41_forced_tool_choice,
     is_forced_tool_choice,
     prepare_forced_tools,
     single_tool_completion,
     single_tool_stream,
     stream_forced_completion,
+    validate_forced_tool_choice,
 )
 from ..utils import (
     DEEPSEEK_TOOL_CALL_FAMILY,
@@ -97,7 +102,9 @@ from ..utils import (
     QWEN_TOOL_CALL_FAMILY,
     QWEN_TOOL_CALL_SYMBOLS,
     ChatModelMixin,
+    continuous_usage_requested,
     generate_completion_chunk,
+    with_continuous_usage,
 )
 from ..weight_cache import WeightCachedModel
 from .utils import vllm_check
@@ -110,19 +117,8 @@ _PYTORCH_QUANTIZATION_UNSUPPORTED_REASON = (
 )
 
 if TYPE_CHECKING:
+    from vllm.executor.executor_base import ExecutorBase
     from vllm.outputs import RequestOutput
-
-    # Handle ExecutorBase type import for different vLLM versions
-    # vLLM >= 0.11.1: from vllm.v1.executor import Executor
-    # vLLM < 0.11.1: from vllm.executor.executor_base import ExecutorBase
-    try:
-        from vllm.v1.executor import Executor as ExecutorBase
-    except ImportError:
-        try:
-            from vllm.executor.executor_base import ExecutorBase
-        except ImportError:
-            # If vLLM is not installed, define a placeholder for type checking
-            ExecutorBase = Any  # type: ignore
 
 
 VLLMMultimodalLimit = Union[int, Dict[str, Any]]
@@ -204,6 +200,7 @@ class VLLMMultimodalPreflightResult(TypedDict):
     effective_max_tokens: Optional[int]
 
 
+_VLLM_IMPORT_ERROR: Optional[str] = None
 try:
     if is_vacc_available():
         import vllm_vacc  # noqa: F401
@@ -212,14 +209,16 @@ try:
 
     if not getattr(vllm, "__version__", None):
         raise ImportError(
-            "vllm not installed properly, or wrongly be found in sys.path"
+            f"Module 'vllm' loaded from {getattr(vllm, '__file__', None)!r} "
+            "has no __version__ value."
         )
 
     VLLM_INSTALLED = True
     VLLM_VERSION = version.parse(vllm.__version__)
-except ImportError:
+except ImportError as exc:
     VLLM_INSTALLED = False
     VLLM_VERSION = None
+    _VLLM_IMPORT_ERROR = dependency_import_message("vllm", exc)
 
 
 def _get_transformers_version() -> Optional[version.Version]:
@@ -231,7 +230,8 @@ def _get_transformers_version() -> Optional[version.Version]:
 
 
 DEFAULT_VLLM_VERSION = version.parse("0.21.0")
-MINICPMV47_MIN_VLLM_VERSION = version.parse("0.31.1rc1.dev281+gc85616efc")
+MIN_VLLM_REQUEST_PRIORITY_VERSION = version.parse("0.6.3")
+MINICPMV47_MIN_VLLM_VERSION = version.parse("0.32.0")
 
 
 def _is_gpt_oss_model(model_family: Optional["LLMFamilyV2"]) -> bool:
@@ -629,6 +629,66 @@ class VLLMModel(WeightCachedModel, LLM):
                         "disabled during thinking"
                     )
 
+    def _deepseek_v41_forces_tools(self, config: Dict) -> bool:
+        family = getattr(self, "model_family", None)
+        name = getattr(family, "model_family", None) or getattr(
+            family, "model_name", ""
+        )
+        return is_deepseek_v41_forced_tool_choice(config, name)
+
+    def _prepare_openai_forced_tool_config(self, config: Dict) -> Dict:
+        if config.get("_pd_kv_transfer_params") is not None:
+            raise NotImplementedError(
+                "Forced tool choice is not supported for P/D models"
+            )
+        # The tool-call array is the only decoding constraint vLLM may receive.
+        # A user guided_* option would replace it or make vLLM reject the
+        # request. response_format applies only to text replies and is
+        # replaced by prepare_forced_tools.
+        conflicts = [
+            key
+            for key in (
+                "guided_choice",
+                "guided_regex",
+                "guided_grammar",
+                "guided_json_object",
+            )
+            if config.get(key)
+        ]
+        if config.get("guided_json") is not None:
+            conflicts.insert(0, "guided_json")
+        if conflicts:
+            raise ValueError(
+                "Forced tool choice cannot be combined with " + ", ".join(conflicts)
+            )
+        context = (
+            ChatModelMixin._get_chat_template_kwargs_from_generate_config(
+                config, getattr(self, "reasoning_parser", None)
+            )
+            or {}
+        )
+        if context.get("enable_thinking") and context.get("reasoning_effort") != "none":
+            raise ValueError(
+                "Forced tool choice requires disabling thinking for DeepSeek V4.1"
+            )
+        config = {
+            **config,
+            "chat_template_kwargs": {
+                **context,
+                "enable_thinking": False,
+                "thinking": False,
+            },
+        }
+        validate_forced_tool_choice(config)
+        self._validate_forced_tools(config)
+        return config
+
+    def prepare_reasoning_request(self, config: Dict) -> Dict:
+        config = super().prepare_reasoning_request(config)
+        if self._deepseek_v41_forces_tools(config):
+            config = self._prepare_openai_forced_tool_config(config)
+        return config
+
     def _prepare_structured_reasoning_prompt(
         self, prompt: Union[str, dict], config: Dict, context: Dict
     ) -> Union[str, dict]:
@@ -693,7 +753,8 @@ class VLLMModel(WeightCachedModel, LLM):
             or {}
         )
         budget = context.get("thinking_budget")
-        if budget is None or not context.get("enable_thinking"):
+        # 0 is a template-level budget (Seed-OSS), never an engine budget.
+        if not budget or not context.get("enable_thinking"):
             return
         if parser is None or not (
             parser.reasoning_start_tag or parser.reasoning_end_tag
@@ -720,6 +781,61 @@ class VLLMModel(WeightCachedModel, LLM):
             )
         config["thinking_token_budget"] = budget
 
+    async def get_chat_routing_tokens(
+        self, messages: List[Dict], config: Dict
+    ) -> Optional[List[int]]:
+        # Only the hybrid GPU connector publishes the exact prefix fingerprints
+        # used by routing today. Avoid rendering or fetching multimodal inputs.
+        engine = getattr(self, "_engine", None)
+        transfer = getattr(
+            getattr(engine, "vllm_config", None), "kv_transfer_config", None
+        )
+        if getattr(transfer, "kv_connector", None) not in (
+            "XavierHybridGPUConnector",
+            "XavierHybridTieredConnector",
+        ):
+            return None
+        if (
+            self._deepseek_v41_forces_tools(config)
+            or config.get("lora_name")
+            or config.get("add_special_tokens") is False
+            or config.get("truncate_prompt_tokens") is not None
+            or config.get("prompt_logprobs") is not None
+            or any(
+                isinstance(message.get("content"), list)
+                and any(
+                    not isinstance(part, dict) or part.get("type") != "text"
+                    for part in message["content"]
+                )
+                for message in messages
+            )
+        ):
+            return None
+        prepare_inputs = getattr(self, "_prepare_chat_inputs", None)
+        if prepare_inputs is None:
+            return None
+        # Routing sees the request before REST normalizes its reasoning controls.
+        # Apply the loaded model's rules so we hash the generation prompt.
+        config = (
+            self.prepare_reasoning_request(config)
+            if has_reasoning_controls(config)
+            else copy.deepcopy(config)
+        )
+        self._normalize_tool_choice_for_prompt(config)
+        prompt, _, context, config = await prepare_inputs(
+            copy.deepcopy(messages), config
+        )
+        prompt = self._prepare_structured_reasoning_prompt(
+            prompt, config or {}, context
+        )
+        if isinstance(prompt, dict) and prompt.get("multi_modal_data"):
+            return None
+        tokenizer = await self._get_tokenizer(None)
+        # Text input is tokenized by EngineCore with default special-token
+        # handling when an explicit generation budget is supplied.
+        tokens = await self._gen_tokens_prompt(tokenizer, prompt, {})
+        return tokens["prompt_token_ids"]
+
     async def async_count_tokens(
         self, messages: List[Dict], config: Optional[Dict] = None
     ) -> int:
@@ -730,12 +846,23 @@ class VLLMModel(WeightCachedModel, LLM):
             )
         config = copy.deepcopy(config or {})
         messages = copy.deepcopy(messages)
+        # Count the same constrained prompt that async_chat sends to the engine.
+        anthropic = config.pop("_anthropic_request", False)
         if is_forced_tool_choice(config):
-            messages, config = prepare_forced_tools(messages, config)
-        else:
-            self._normalize_tool_choice_for_prompt(config)
+            if anthropic:
+                messages, config = prepare_forced_tools(messages, config)
+            elif self._deepseek_v41_forces_tools(config):
+                config = self._prepare_openai_forced_tool_config(config)
+                messages, config = prepare_forced_tools(messages, config)
+            else:
+                validate_forced_tool_choice(config)
+        config = config or {}
+        config.pop("parallel_tool_calls", None)
+        self._normalize_tool_choice_for_prompt(config)
         prompt, _tools, context, config = await prepare_inputs(messages, config)
         config = config or {}
+        if anthropic:
+            config["_anthropic_request"] = True
         prompt = self._prepare_structured_reasoning_prompt(prompt, config, context)
         lora = next(
             (
@@ -797,6 +924,12 @@ class VLLMModel(WeightCachedModel, LLM):
             processor.renderer.mm_processor = copy.copy(mm_processor)
             processor.renderer.mm_processor.cache = None
             processor.renderer._mm_cache_stats = None
+            # Newer vLLM renderers pass their own sender cache into
+            # MMProcessorInputs instead of reading mm_processor.cache, so the
+            # copied renderer must not share it either.
+            for cache_name in ("_mm_processor_cache", "_mm_processor_only_cache"):
+                if hasattr(renderer, cache_name):
+                    setattr(processor.renderer, cache_name, None)
             preprocessor = getattr(processor, "input_preprocessor", None)
             if preprocessor is not None:
                 processor.input_preprocessor = copy.copy(preprocessor)
@@ -956,8 +1089,11 @@ class VLLMModel(WeightCachedModel, LLM):
             "effective_max_tokens": effective_max_tokens,
         }
 
-    async def _forced_tool_chat(self, messages, config, request_id):
-        self._validate_forced_tools(config)
+    async def _forced_tool_chat(self, messages, config, request_id, *, anthropic=True):
+        if anthropic:
+            self._validate_forced_tools(config)
+        else:
+            config = self._prepare_openai_forced_tool_config(config)
         stream = config.get("stream", False)
         include_usage = (config.get("stream_options") or {}).get("include_usage", False)
         context = self._get_chat_template_kwargs_from_generate_config(config, self.reasoning_parser) or {}  # type: ignore[attr-defined]
@@ -970,7 +1106,8 @@ class VLLMModel(WeightCachedModel, LLM):
             "chat_template_kwargs": {**context, "reasoning_content": True},
         }
         messages, config = prepare_forced_tools(messages, config)
-        config["_anthropic_request"] = True
+        if anthropic:
+            config["_anthropic_request"] = True
         config["stream"] = False
         completion = await self.async_chat(messages, config, request_id=request_id)  # type: ignore[attr-defined]
         completion = convert_forced_completion(completion)
@@ -1022,6 +1159,13 @@ class VLLMModel(WeightCachedModel, LLM):
         # used to call async
         self._loop = None
         self._init_weight_cache(model_config or {})
+
+    def supports_chat_priority(self) -> bool:
+        return (
+            VLLM_VERSION is not None
+            and VLLM_VERSION >= MIN_VLLM_REQUEST_PRIORITY_VERSION
+            and (self._model_config or {}).get("scheduling_policy") == "priority"
+        )
 
     def supports_agent_cache_lifecycle(self) -> bool:
         config = self._xavier_config or {}
@@ -1243,31 +1387,16 @@ class VLLMModel(WeightCachedModel, LLM):
         return envs.is_set("VLLM_USE_V1") and envs.VLLM_USE_V1
 
     def load(self):
-        try:
+        with dependency_import_guard("vllm"):
             import vllm
             from vllm.engine.arg_utils import AsyncEngineArgs
             from vllm.engine.async_llm_engine import AsyncLLMEngine
             from vllm.lora.request import LoRARequest
 
-            # Handle ExecutorBase import for different vLLM versions
-            # vLLM >= 0.11.1: from vllm.v1.executor import Executor
-            # vLLM < 0.11.1: from vllm.executor.executor_base import ExecutorBase
-            try:
-                from vllm.v1.executor import Executor as ExecutorBase
-            except ImportError:
-                from vllm.executor.executor_base import ExecutorBase
-        except ImportError:
-            error_message = "Failed to import module 'vllm'"
-            installation_guide = [
-                "Please make sure 'vllm' is installed. ",
-                "You can install it by `pip install vllm`\n",
-            ]
-
-            raise ImportError(f"{error_message}\n\n{''.join(installation_guide)}")
-
         if not getattr(vllm, "__version__", None):
             raise ImportError(
-                "vllm not installed properly, or wrongly be found in sys.path"
+                f"Module 'vllm' loaded from {getattr(vllm, '__file__', None)!r} "
+                "has no __version__ value."
             )
         global VLLM_INSTALLED, VLLM_VERSION
         VLLM_INSTALLED = True
@@ -1516,7 +1645,7 @@ class VLLMModel(WeightCachedModel, LLM):
                                 @classmethod
                                 def _get_executor_cls(
                                     cls, engine_config: VllmConfig
-                                ) -> Type[ExecutorBase]:
+                                ) -> Type["ExecutorBase"]:
                                     return partial(  # type: ignore
                                         XinferenceDistributedExecutor,
                                         pool_addresses=worker_addresses,
@@ -1527,6 +1656,15 @@ class VLLMModel(WeightCachedModel, LLM):
                             self._engine = XinferenceAsyncLLMEngine.from_engine_args(
                                 engine_args
                             )
+                        elif VLLM_VERSION >= version.parse("0.34.0"):
+                            from .distributed_executor_v1 import (
+                                XinferenceDistributedExecutorV1,
+                            )
+
+                            XinferenceDistributedExecutorV1.configure_engine_args(
+                                engine_args, worker_addresses, self._n_worker
+                            )
+                            self._engine = AsyncLLMEngine.from_engine_args(engine_args)
                         else:
                             from vllm.v1.executor.abstract import Executor
 
@@ -2265,7 +2403,7 @@ class VLLMModel(WeightCachedModel, LLM):
         if "generate" not in llm_family.model_ability:
             return False, "vLLM base engine requires generate ability"
         if not VLLM_INSTALLED and not _virtual_env_allows_missing_vllm():
-            return False, "vLLM library is not installed"
+            return False, _VLLM_IMPORT_ERROR or "vLLM could not be loaded"
         return True
 
     @staticmethod
@@ -2508,23 +2646,15 @@ class VLLMModel(WeightCachedModel, LLM):
     ) -> Union[Completion, AsyncGenerator[CompletionChunk, None]]:
         priority = validate_request_priority((generate_config or {}).get("priority", 0))
         if priority:
-            if VLLM_VERSION < version.parse("0.6.3"):
+            if VLLM_VERSION < MIN_VLLM_REQUEST_PRIORITY_VERSION:
                 raise ValueError(VLLM_PRIORITY_VERSION)
             if (self._model_config or {}).get(
                 "scheduling_policy", "fcfs"
             ) != "priority":
                 raise ValueError(VLLM_PRIORITY_DISABLED)
         cache_salt = validate_cache_salt((generate_config or {}).get("cache_salt"))
-        try:
+        with dependency_import_guard("vllm"):
             from vllm.sampling_params import SamplingParams
-        except ImportError:
-            error_message = "Failed to import module 'vllm'"
-            installation_guide = [
-                "Please make sure 'vllm' is installed. ",
-                "You can install it by `pip install vllm`\n",
-            ]
-
-            raise ImportError(f"{error_message}\n\n{''.join(installation_guide)}")
 
         use_native_cache_salt = False
         if cache_salt is not None:
@@ -2904,7 +3034,11 @@ class VLLMModel(WeightCachedModel, LLM):
                 total_tokens = usage["total_tokens"]
                 chunk["usage"] = usage
 
-                if tools:
+                if tools and not getattr(
+                    getattr(self, "tool_parser", None),
+                    "handles_tool_call_marker",
+                    False,
+                ):
                     """
                     The qwen2 tool call returns format like this:
                     <tool_call>
@@ -3070,19 +3204,35 @@ class VLLMModel(WeightCachedModel, LLM):
 
         async def tracked_results():
             completed = False
+            context_error: Optional[ContextLengthExceeded] = None
             try:
-                async for request_output in results_iterator:
-                    # vLLM V1 reports failed KV loads as terminal outputs, not
-                    # exceptions. Raise before either completion conversion path.
-                    if any(
-                        output.finish_reason == "error"
-                        for output in getattr(request_output, "outputs", ())
-                    ):
-                        raise RuntimeError(
-                            f"vLLM request {request_id} failed (finish_reason=error)"
-                        )
-                    yield request_output
-                completed = True
+                try:
+                    async for request_output in results_iterator:
+                        # vLLM V1 reports failed KV loads as terminal outputs, not
+                        # exceptions. Raise before either completion conversion path.
+                        if any(
+                            output.finish_reason == "error"
+                            for output in getattr(request_output, "outputs", ())
+                        ):
+                            raise RuntimeError(
+                                f"vLLM request {request_id} failed "
+                                "(finish_reason=error)"
+                            )
+                        yield request_output
+                    completed = True
+                except Exception as exc:
+                    # vLLM may reject an overlong prompt (e.g. in its 0.32
+                    # renderer) with an engine exception type the API process
+                    # cannot import.  Replace it before it crosses the actor.
+                    context_error = normalize_vllm_context_error(
+                        exc, getattr(self, "_context_length", None)
+                    )
+                    if context_error is None:
+                        raise
+                # Raise outside the handler so the vLLM exception is not kept
+                # as __context__ on the actor-serialized replacement.
+                if context_error is not None:
+                    raise context_error
             finally:
                 try:
                     if not completed:
@@ -3203,7 +3353,7 @@ class VLLMChatModel(VLLMModel, ChatModelMixin):
         if "chat" not in llm_family.model_ability:
             return False, "vLLM chat engine requires chat ability"
         if not VLLM_INSTALLED and not _virtual_env_allows_missing_vllm():
-            return False, "vLLM library is not installed"
+            return False, _VLLM_IMPORT_ERROR or "vLLM could not be loaded"
         return True
 
     def _sanitize_chat_config(
@@ -3313,9 +3463,14 @@ class VLLMChatModel(VLLMModel, ChatModelMixin):
         request_id: Optional[str] = None,
     ) -> Union[ChatCompletion, AsyncGenerator[ChatCompletionChunk, None]]:
         generate_config = dict(generate_config or {})
+        continuous_usage = continuous_usage_requested(generate_config)
         anthropic = generate_config.pop("_anthropic_request", False)
-        if anthropic and is_forced_tool_choice(generate_config):
-            return await self._forced_tool_chat(messages, generate_config, request_id)
+        if (anthropic and is_forced_tool_choice(generate_config)) or (
+            self._deepseek_v41_forces_tools(generate_config)
+        ):
+            return await self._forced_tool_chat(
+                messages, generate_config, request_id, anthropic=anthropic
+            )
         plain_json = self._use_legacy_constraints(generate_config, anthropic)
         parallel_tool_calls = generate_config.pop("parallel_tool_calls", True)
         self._normalize_tool_choice_for_prompt(generate_config)
@@ -3356,11 +3511,12 @@ class VLLMChatModel(VLLMModel, ChatModelMixin):
                 full_prompt, generate_config, tools, request_id=request_id
             )
             assert isinstance(agen, AsyncGenerator)
+            stream_ctx = with_continuous_usage(chat_template_kwargs, continuous_usage)
             if parse_harmony:
                 from ..harmony import async_stream_harmony_chat_completion_chunks
 
                 raw_stream = self._async_to_chat_completion_chunks(
-                    agen, None, chat_template_kwargs
+                    agen, None, stream_ctx
                 )
                 return async_stream_harmony_chat_completion_chunks(
                     raw_stream,
@@ -3369,11 +3525,11 @@ class VLLMChatModel(VLLMModel, ChatModelMixin):
                 )
             if tools:
                 result_stream = self._async_to_tool_completion_chunks(
-                    agen, chat_template_kwargs, tools
+                    agen, stream_ctx, tools
                 )
             else:
                 result_stream = self._async_to_chat_completion_chunks(
-                    agen, parser, chat_template_kwargs
+                    agen, parser, stream_ctx
                 )
             if parallel_tool_calls is False:
                 return cast(
@@ -3459,8 +3615,8 @@ class VLLMMultiModel(VLLMModel, ChatModelMixin):
             if effective_version < MINICPMV47_MIN_VLLM_VERSION:
                 return (
                     False,
-                    "MiniCPM-V-4.7 requires vLLM nightly "
-                    "0.31.1rc1.dev281+gc85616efc or newer (PR #58674)",
+                    f"MiniCPM-V-4.7 requires vLLM >= {MINICPMV47_MIN_VLLM_VERSION}; "
+                    f"found {effective_version}",
                 )
             _append_unique(
                 supported_architectures, "MiniCPMV4_7ForConditionalGeneration"
@@ -3502,7 +3658,7 @@ class VLLMMultiModel(VLLMModel, ChatModelMixin):
         # time. Hardware/OS checks above stay unconditional because virtualenv
         # cannot add a GPU or change the OS.
         if not VLLM_INSTALLED and not _virtual_env_allows_missing_vllm():
-            return False, "vLLM library is not installed"
+            return False, _VLLM_IMPORT_ERROR or "vLLM could not be loaded"
         return True
 
     @staticmethod
@@ -3927,9 +4083,14 @@ class VLLMMultiModel(VLLMModel, ChatModelMixin):
         request_id: Optional[str] = None,
     ) -> Union[ChatCompletion, AsyncGenerator[ChatCompletionChunk, None]]:
         generate_config = dict(generate_config or {})
+        continuous_usage = continuous_usage_requested(generate_config)
         anthropic = generate_config.pop("_anthropic_request", False)
-        if anthropic and is_forced_tool_choice(generate_config):
-            return await self._forced_tool_chat(messages, generate_config, request_id)
+        if (anthropic and is_forced_tool_choice(generate_config)) or (
+            self._deepseek_v41_forces_tools(generate_config)
+        ):
+            return await self._forced_tool_chat(
+                messages, generate_config, request_id, anthropic=anthropic
+            )
         plain_json = self._use_legacy_constraints(generate_config, anthropic)
         parallel_tool_calls = generate_config.pop("parallel_tool_calls", True)
         self._normalize_tool_choice_for_prompt(generate_config)
@@ -3960,13 +4121,14 @@ class VLLMMultiModel(VLLMModel, ChatModelMixin):
                 request_id=request_id,
             )
             assert isinstance(agen, AsyncGenerator)
+            stream_ctx = with_continuous_usage(chat_template_kwargs, continuous_usage)
             if tools:
                 result_stream = self._async_to_tool_completion_chunks(
-                    agen, chat_template_kwargs, tools
+                    agen, stream_ctx, tools
                 )
             else:
                 result_stream = self._async_to_chat_completion_chunks(
-                    agen, parser, chat_template_kwargs
+                    agen, parser, stream_ctx
                 )
             if parallel_tool_calls is False:
                 return cast(

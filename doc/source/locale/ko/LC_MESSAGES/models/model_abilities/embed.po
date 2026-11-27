@@ -130,6 +130,10 @@ msgstr ""
 "``llama.cpp``: GGUF 형식의 임베딩 모델을 서빙합니다. 일치하는 모델 사양이 GGUF일 때 기본으로 "
 "선택됩니다."
 
+#: models/model_abilities/embed.rst:55
+msgid "For models that support ``dimensions`` with the ``sentence_transformers`` engine, send a positive integer up to the model's native embedding dimension. Invalid values return HTTP 400 for that request."
+msgstr "``sentence_transformers`` 엔진에서 ``dimensions`` 옵션을 지원하는 모델에는 모델의 원래 임베딩 차원 이하의 양의 정수를 지정하세요. 유효하지 않은 값을 지정한 요청에는 HTTP 400을 반환합니다."
+
 #: ../../source/models/model_abilities/embed.rst:55
 msgid "Truncating input"
 msgstr "입력 자르기"
@@ -219,4 +223,15 @@ msgstr ""
 
 #~ msgid "Learn from an example demonstrating how to use embed API via LangChain"
 #~ msgstr "LangChain을 통해 임베딩 API를 사용하는 방법을 예제 하나로 배워보세요."
+
+#: models/model_abilities/embed.rst:69
+msgid ""
+"When vLLM or llama.cpp rejects an embedding input for exceeding its context "
+"limit, the API returns HTTP 400 for that request. If synchronous vLLM leaves"
+" work queued after a rejection, the existing engine error response applies. "
+"Engines can still truncate inputs according to their own defaults."
+msgstr ""
+"vLLM 또는 llama.cpp가 컨텍스트 한도를 초과한 임베딩 입력을 거부하면 API는 해당 요청에 HTTP 400을 반환합니다. 동기"
+" vLLM이 거부 후에도 작업을 대기열에 남겨 두면 기존 엔진 오류 응답이 적용됩니다. 엔진은 각자의 기본 설정에 따라 입력을 잘라낼 수"
+" 있습니다."
 

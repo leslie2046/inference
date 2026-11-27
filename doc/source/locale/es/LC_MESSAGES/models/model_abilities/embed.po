@@ -144,6 +144,10 @@ msgstr ""
 "selecciona de forma predeterminada cuando la especificación de modelo "
 "coincidente está en formato GGUF."
 
+#: models/model_abilities/embed.rst:55
+msgid "For models that support ``dimensions`` with the ``sentence_transformers`` engine, send a positive integer up to the model's native embedding dimension. Invalid values return HTTP 400 for that request."
+msgstr "En los modelos que admiten ``dimensions`` con el motor ``sentence_transformers``, envía un entero positivo que no supere la dimensión nativa del vector del modelo. Si el valor no es válido, esa solicitud recibe HTTP 400."
+
 #: ../../source/models/model_abilities/embed.rst:55
 msgid "Truncating input"
 msgstr "Truncar la entrada"
@@ -244,4 +248,17 @@ msgstr ""
 #~ "Aprende cómo usar la API de "
 #~ "embeddings a través de LangChain con "
 #~ "un ejemplo."
+
+#: models/model_abilities/embed.rst:69
+msgid ""
+"When vLLM or llama.cpp rejects an embedding input for exceeding its context "
+"limit, the API returns HTTP 400 for that request. If synchronous vLLM leaves"
+" work queued after a rejection, the existing engine error response applies. "
+"Engines can still truncate inputs according to their own defaults."
+msgstr ""
+"Si vLLM o llama.cpp rechaza una entrada de embeddings porque supera su "
+"límite de contexto, la API devuelve HTTP 400 para esa solicitud. Si el modo "
+"síncrono de vLLM deja tareas en cola tras el rechazo, se mantiene la "
+"respuesta de error del motor. Los motores pueden seguir truncando las "
+"entradas según su configuración predeterminada."
 

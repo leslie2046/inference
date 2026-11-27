@@ -95,6 +95,9 @@ jobs:
       - name: Test live account permissions
         if: ${{ needs.changes.outputs.docs_only != 'true' }}
         run: cd frontend && npm run test:permissions
+      - name: Test user management authorization
+        if: ${{ needs.changes.outputs.docs_only != 'true' }}
+        run: cd frontend && npm run test:user-management
       - name: Test catalog refresh controls
         if: ${{ needs.changes.outputs.docs_only != 'true' }}
         run: cd frontend && npm run test:catalog-refresh
@@ -107,6 +110,9 @@ jobs:
       - name: Test model launch visibility and progress
         if: ${{ needs.changes.outputs.docs_only != 'true' }}
         run: cd frontend && npm run test:launch-progress
+      - name: Test cluster information and per-device metrics
+        if: ${{ needs.changes.outputs.docs_only != 'true' }}
+        run: cd frontend && npm run test:cluster-gpu
       - name: Test model and service upgrade controls
         if: ${{ needs.changes.outputs.docs_only != 'true' }}
         run: cd frontend && npm run test:model-reload && npm run test:worker-relaunch && npm run test:service-relaunch && npm run test:software-update && npm run test:sidebar
@@ -580,12 +586,16 @@ jobs:
             benchmark/tests/test_benchmark_sglang_pd.py
             benchmark/tests/test_analyze_pd_profile.py
             xinference/model/audio/tests/test_audio_batching.py
+            xinference/model/audio/tests/test_audio_utils.py
+            xinference/model/audio/tests/test_native_async_audio.py
             xinference/model/audio/tests/test_cosyvoice_security.py
             xinference/model/audio/tests/test_audio8_tts.py
+            xinference/model/audio/tests/test_dots_tts.py
             xinference/model/audio/tests/test_kokoro.py::test_kokoro_dependencies_exclude_broken_preshed
             xinference/model/audio/tests/test_funasr_realtime.py
             xinference/model/audio/tests/test_funasr_realtime_probe.py
             xinference/model/audio/tests/test_funasr_realtime_sdk.py
+            xinference/model/audio/tests/test_qwen3_asr.py
             xinference/model/llm/tests/test_audio_url.py
             xinference/model/llm/transformers/tests/test_qwen2_audio.py
             xinference/model/llm/sglang/tests/test_xavier.py
@@ -596,6 +606,8 @@ jobs:
             xinference/model/llm/sglang/tests/test_runtime.py
             xinference/model/llm/sglang/tests/test_anthropic_controls.py
             xinference/model/llm/sglang/tests/test_reasoning_adapter.py
+            xinference/model/llm/sglang/tests/test_xavier_pools.py
+            xinference/model/llm/sglang/tests/test_deepseek_v41.py
             xinference/model/llm/vllm/tests/test_anthropic_controls.py
             xinference/model/llm/vllm/tests/test_cache_salt.py
             xinference/model/llm/vllm/tests/test_reasoning_adapter.py
@@ -622,6 +634,7 @@ jobs:
             xinference/model/llm/vllm/xavier/test/test_local_directory.py
             xinference/model/llm/vllm/xavier/test/test_local_read.py
             xinference/model/llm/vllm/xavier/test/test_gpu_transfer.py
+            xinference/model/llm/vllm/xavier/test/test_shard_gpu_transfer.py
             xinference/model/llm/vllm/xavier/test/test_kv_schema.py
             xinference/model/llm/vllm/xavier/test/test_cross_engine.py
             xinference/model/llm/vllm/xavier/test/test_cache_salt.py
@@ -632,6 +645,7 @@ jobs:
             xinference/model/llm/vllm/xavier/test/test_request_transfer.py
             xinference/model/llm/vllm/xavier/test/test_transfer_blocks.py
             xinference/model/llm/vllm/xavier/test/test_review_regressions.py
+            xinference/model/llm/vllm/xavier/test/test_tensor_parallel.py
           PYTORCH_MPS_HIGH_WATERMARK_RATIO: 1.0
           PYTORCH_MPS_LOW_WATERMARK_RATIO: 0.2
           XFORMERS_FORCE_DISABLE_TRITON: 1

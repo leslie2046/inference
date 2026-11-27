@@ -58,6 +58,7 @@ class VideoModelFamilyV2(CacheableModelSpec, ModelInstanceInfoMixin):
     lightning_versions: Optional[List[str]]
     lightning_model_file_name_template: Optional[str]
     lightning_version_configs: Optional[Dict[str, Dict[str, Any]]]
+    lightning_inference_steps: Optional[int] = None
     text_encoder_model_id: Optional[str] = None
     text_encoder_model_revision: Optional[str] = None
     virtualenv: Optional[VirtualEnvSettings]
@@ -66,7 +67,7 @@ class VideoModelFamilyV2(CacheableModelSpec, ModelInstanceInfoMixin):
         extra = "allow"
 
     def to_description(self):
-        return {
+        description = {
             "model_type": "video",
             "address": getattr(self, "address", None),
             "accelerators": getattr(self, "accelerators", None),
@@ -76,6 +77,9 @@ class VideoModelFamilyV2(CacheableModelSpec, ModelInstanceInfoMixin):
             "model_ability": self.model_ability,
             "model_engine": getattr(self, "model_engine", None),
         }
+        if self.lightning_inference_steps is not None:
+            description["lightning_inference_steps"] = self.lightning_inference_steps
+        return description
 
     def to_version_info(self):
         from ..cache_manager import CacheManager
@@ -204,6 +208,45 @@ def create_video_model_instance(
 
     kwargs = apply_runtime_precision(model_spec, model_engine, kwargs)
 
+    if model_spec.model_family == "LTX2":
+        from .ltx2 import LTX2VideoModel
+
+        LTX2VideoModel.validate_model_spec(model_spec)
+        if model_path is not None:
+            raise ValueError(
+                "LTX-2.5 must be downloaded from its official Hugging Face or "
+                "ModelScope source; a custom model_path is not allowed"
+            )
+
+        def _is_set(value: Any) -> bool:
+            if value is None or value is False:
+                return False
+            if isinstance(value, str):
+                return value.strip().lower() not in {"", "false", "none", "off"}
+            return True
+
+        forbidden_options = [
+            key
+            for key in (
+                "quantization_config",
+                "load_in_4bit",
+                "load_in_8bit",
+                "layerwise_cast",
+                "gguf_quantization",
+            )
+            if key in kwargs and _is_set(kwargs[key])
+        ]
+        if _is_set(quantization):
+            forbidden_options.append("quantization")
+        if "variant" in kwargs and _is_set(kwargs["variant"]):
+            forbidden_options.append("variant")
+        if gguf_model_path or _is_set(gguf_quantization) or forbidden_options:
+            raise ValueError(
+                "LTX-2.5 only supports the official BF16 weights; "
+                "quantization, GGUF, and alternate weight variants are not allowed"
+            )
+        gguf_quantization = None
+
     if model_engine is None:
         available_engines = VIDEO_ENGINES.get(model_name, {})
         model_engine = next(iter(available_engines), "diffusers")
@@ -252,7 +295,7 @@ def create_video_model_instance(
 
     model_spec = model_spec.copy()
     model_spec.model_engine = model_engine
-    if model_engine.lower() == "mlx":
+    if model_engine is not None and model_engine.lower() == "mlx":
         kwargs["_xinference_enable_virtual_env"] = enable_virtual_env
     model = model_cls(
         model_uid,

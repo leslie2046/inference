@@ -100,6 +100,34 @@ More details refer to: https://platform.openai.com/docs/api-reference/chat?lang=
         max_tokens=1024
     )
 
+Inline PDF attachments
+======================
+
+For vision-capable models, Chat Completions accepts Base64 PDF data in a user message's ``file.file_data``. Xinference renders up to 20 PDF pages per request as images, subject to the model's image limits. Install ``xinference[image]`` to enable PDF rendering.
+
+.. code-block:: python
+
+    import base64
+    from pathlib import Path
+
+    pdf = base64.b64encode(Path("report.pdf").read_bytes()).decode("ascii")
+    client.chat.completions.create(
+        model=model_uid,
+        messages=[{
+            "role": "user",
+            "content": [
+                {
+                    "type": "file",
+                    "file": {
+                        "filename": "report.pdf",
+                        "file_data": f"data:application/pdf;base64,{pdf}",
+                    },
+                },
+                {"type": "text", "text": "Summarize this report."},
+            ],
+        }],
+    )
+
 Agent cache lifecycle
 =====================
 
@@ -125,16 +153,20 @@ For streaming requests, set ``stream_options={"include_usage": True}`` to receiv
 Chat replica affinity
 =====================
 
-For a model with ordinary chat replicas, send the same optional ``routing_key`` for each request in a session. Xinference prefers the last replica selected for that model, credential and key. If the replica is unavailable or at its configured request limit, Xinference tries another replica. Requests without a key use round-robin routing. The key must be a non-blank string of at most 128 characters and does not control cache isolation.
+For a model with ordinary chat replicas, send the same optional ``routing_key`` for each request in a session. Xinference uses in-flight request counts and available cache information to select a replica. The last replica for the same model, credential and key breaks ties. With ``priority_hint: -1`` and no explicit ``priority``, requests prefer the least loaded replica, even without a routing key. Other requests without a key use round-robin routing. The key must be a non-blank string of at most 128 characters and does not control cache isolation.
 
 Set ``routing_key`` in ``extra_body`` with the OpenAI client or in ``generate_config`` with the Xinference client. The response from ``GET /v1/models/{model_uid}`` includes ``supports_chat_session_affinity: true`` for models that support this feature.
 
 Xinference retains at most 4096 routing keys per model in a least-recently-used table shared across credentials. High key churn from one credential can evict another credential's affinity; this affects replica preference only.
 
-With vLLM, affinity uses a positive integer ``max_num_seqs`` multiplied by the number of data-parallel ranks served by the replica as an advisory capacity. External load balancing serves one rank; hybrid load balancing counts local ranks. Invalid capacity values disable this engine-specific probe. Below this capacity, requests keep affinity and can batch. If all replicas are busy, Xinference keeps the preferred replica and its normal queueing and admission behavior. This probe counts requests, so requests with ``n > 1`` may consume more sequence slots than counted. Moving to another replica may incur prefix recomputation or KV transfer; the policy does not estimate these costs or reserve capacity.
+With vLLM, affinity uses a positive integer ``max_num_seqs`` multiplied by the number of data-parallel ranks served by the replica as an advisory capacity. External load balancing serves one rank; hybrid load balancing counts local ranks. Invalid values disable this engine-specific capacity check. If every replica is busy, Xinference uses the preferred replica's normal admission behavior. The load counts requests, including pending reservations, so requests with ``n > 1`` may consume more sequence slots than counted.
+
+For text prompts using the vLLM Xavier hybrid GPU or tiered connector, Xinference can match resident GPU prefixes using the prompt tokens and ``cache_salt``. A longer prefix can favor a replica that has one more request in flight. Other adapters use load and affinity when cache information is unavailable. An explicit nonzero ``priority`` preserves session affinity until the preferred replica is unavailable or full.
 
 OpenAI Client Tool Calls
 ========================
+
+With ``stream=True``, concatenate ``delta.tool_calls[].function.arguments`` fragments by tool-call index. Wait for ``finish_reason="tool_calls"`` and validate the assembled JSON before executing any tool. With ``finish_reason="length"``, a call can have an ID and a name but incomplete arguments. Do not execute calls from that response.
 
 .. code-block::
 
@@ -553,6 +585,8 @@ With the Xinference Python client, pass ``generate_config={"priority": -10}`` to
         extra_body={"priority": -10},
     )
 
+Clients may send ``priority_hint: -1`` in chat requests when the running model description advertises ``supports_chat_priority``. The selected replica applies the hint through native scheduling or the Xinference priority queue. In prefill/decode deployments, both stages must support priority. An explicit ``priority`` takes precedence. Only ``/v1/chat/completions`` uses this hint. Values other than the integer ``-1`` are ignored. Anthropic Messages and OpenAI Responses ignore the hint.
+
 Invalid priority types or values outside ``[-10000, 10000]`` return HTTP 422; strings, booleans, and fractional numbers are not converted to integers. Nonzero priorities require native priority scheduling to be enabled for vLLM, SGLang, and TRT-LLM versions with a native priority API; otherwise non-streaming requests fail with HTTP 400. For streaming requests, engine configuration and version checks happen after HTTP 200 is sent, so these errors appear in the SSE stream.
 
 
@@ -562,6 +596,8 @@ Chat completion errors
 For ``/v1/chat/completions``, unexpected worker failures return a generic error message. Server logs and error events retain the original diagnostics.
 
 Before streaming starts, system-message ordering errors on strict templates and detected vLLM multimodal per-prompt limit violations return HTTP 400. If live limit lookup is unavailable, validation is deferred to the worker.
+
+``/v1/chat/completions`` and ``/v1/completions`` return HTTP 400 when the request body is not valid JSON, or is valid JSON but not an object, such as ``[]`` or ``null``. This check runs before a model is looked up or streaming starts. A JSON object that fails request-schema validation returns HTTP 422.
 
 For non-streaming requests, recognized context-length violations and known media or cache-salt validation errors return HTTP 400; rate-limit errors return HTTP 429. Messages describe the failure without exposing worker details. Unrecognized worker failures return HTTP 500.
 

@@ -58,21 +58,9 @@ Auto NGL
 .. versionadded:: v1.6.1
     Auto GPU layers estimation is enabled since v1.6.1 when ``n-gpu-layers`` is not specified (default is -1).
 
-This feature automatically detects the number of GPU layers (NGL) for the llama.cpp backend. Please be aware that this
-is not an accurate calculation. Therefore, the ``-ngl`` result might not be the most optimized, and there is still a
-chance of encountering an out-of-memory error.
+With ``xllamacpp`` v2026.11.12361 and later, Xinference uses native llama.cpp GPU memory fitting. Leave ``n_gpu_layers=-1``, ``fit_params=True`` and ``tensor_split`` at its default to enable automatic placement and startup retries after recoverable GPU allocation failures. Explicit layer counts and fitting settings are preserved. Use ``n_gpu_layers=0`` for CPU inference.
 
-Currently, there is no official implementation for auto ngl. Please refer to the following issues for more information:
-
-- https://github.com/ggml-org/llama.cpp/issues/13860
-- https://github.com/ggml-org/llama.cpp/pull/6502
-
-Our implementation is based on the Ollama auto ngl, but there are some differences:
-
-- We utilize device information detected by `xllamacpp <https://github.com/xorbitsai/xllamacpp>`_.
-- We have removed support for less popular architectures, these architectures will use the default calculation.
-- We fall back to offloading all the layers to the GPU if the auto ngl fails.
-- We do not support multimodal projectors embedded into the model GGUF, as this is a very experimental feature.
+Legacy ``xllamacpp`` versions continue to use the Python GPU layer estimator, based on Ollama. If estimation fails, Xinference attempts to offload all layers to the GPU. Memory estimates can still result in out-of-memory errors.
 
 
 Common Issues
@@ -234,13 +222,13 @@ TRT-LLM
 
 .. versionadded:: v4.1.0
 
-The TRT-LLM backend uses the Python LLM API inside the model process. It requires Linux, NVIDIA CUDA GPUs and ``tensorrt-llm>=1.2.1,<1.4`` for ordinary replicas. Model support retains the TensorRT-LLM 1.2.1 text-architecture baseline, including Qwen2/2.5, Qwen3 (dense, MoE and Next), Llama, Mistral/Mixtral, Gemma3, Phi3, DeepSeek, GLM MoE, MiniMax M2, GPT-OSS, Hunyuan, EXAONE, Nemotron, SeedOSS and Starcoder2. Fine-tuned and custom models use the same architecture matching.
+The TRT-LLM backend uses the Python LLM API inside the model process. It requires Linux, NVIDIA CUDA GPUs and ``tensorrt-llm>=1.2.1,<1.4`` or ``>=1.4.0rc3,<1.5`` for ordinary replicas. Model support retains the TensorRT-LLM 1.2.1 text-architecture baseline, including Qwen2/2.5, Qwen3 (dense, MoE and Next), Llama, Mistral/Mixtral, Gemma3, Phi3, DeepSeek, GLM MoE, MiniMax M2, GPT-OSS, Hunyuan, EXAONE, Nemotron, SeedOSS and Starcoder2. Fine-tuned and custom models use the same architecture matching.
 
-The default extra pins ``tensorrt-llm==1.2.1``. Newer versions require an explicit installation override. Version 1.3 pre-releases, such as ``tensorrt-llm==1.3.0rc24``, require an explicit installation choice. Xavier shared caching and both P/D backends accept 1.2.1 or ``>=1.3.0rc24,<1.4``. The 1.3 integration, including P/D, is experimental and has not been GPU-validated; 1.2.1 remains the validated baseline. Request priority requires a native priority API; older versions reject an explicitly supplied ``priority``. See :doc:`client_api`.
+The default extra pins ``tensorrt-llm==1.2.1``. Newer versions require an explicit installation override. Version 1.3 pre-releases, such as ``tensorrt-llm==1.3.0rc24``, require an explicit installation choice. Xavier shared caching and both P/D backends accept 1.2.1 or ``>=1.3.0rc24,<1.4``; ordinary Xavier replicas also accept ``>=1.4.0rc3,<1.5``. The 1.3 integration, including P/D, is experimental and has not been GPU-validated; 1.2.1 remains the validated baseline. Request priority requires a native priority API; older versions reject an explicitly supplied ``priority``. See :doc:`client_api`.
 
-Ordinary replicas accept ``pytorch``, ``fp8`` and ``fp4`` checkpoints, with quantization inferred from the checkpoint configuration. This includes compatible ModelOpt exports and native FP8 block-scaled or MXFP4 weights. Use ModelOpt exports for AWQ; generic Hugging Face AWQ/GPTQ, bitsandbytes, GGUF and MLX checkpoint formats are not supported by this PyTorch loader. TRT validates the checkpoint recipe and GPU kernel requirements at startup. Ordinary replicas accept ``dtype="auto"``, ``"float16"`` or ``"bfloat16"``; TP=PP=CP=1 still applies. Shared caching and P/D have the additional constraints below.
+Ordinary replicas accept ``pytorch``, ``fp8`` and ``fp4`` checkpoints, with quantization inferred from the checkpoint configuration. This includes compatible ModelOpt exports and native FP8 block-scaled or MXFP4 weights. Use ModelOpt exports for AWQ; generic Hugging Face AWQ/GPTQ, bitsandbytes, GGUF and MLX checkpoint formats are not supported by this PyTorch loader. TRT validates the checkpoint recipe and GPU kernel requirements at startup. Ordinary replicas accept ``dtype="auto"``, ``"float16"`` or ``"bfloat16"``. With ``tensorrt-llm>=1.4.0rc3,<1.5``, ``tensor_parallel_size`` defaults to the number of GPUs allocated to the replica, and TRT starts one MPI worker per rank; older versions require TP=1. PP=CP=1 always applies. Shared caching and P/D have the additional constraints below.
 
-The example launches two independent replicas with a shared 512 MiB Xavier CPU cache. Each replica uses one GPU. Install TRT-LLM in a compatible CUDA environment and set ``enable_virtual_env=False``, or use a per-model virtual environment with matching dependencies. Each replica currently requires TP=PP=CP=1, with TRT's worker running directly in the Xinference model process. Qwen3 weights and KV pages use BF16.
+The example launches two independent replicas with a shared 512 MiB Xavier CPU cache. Each replica uses one GPU. Install TRT-LLM in a compatible CUDA environment and set ``enable_virtual_env=False``, or use a per-model virtual environment with matching dependencies. With TP=1, TRT's worker runs directly in the Xinference model process. Qwen3 weights and KV pages use BF16.
 
 .. code-block:: python
 
@@ -262,9 +250,9 @@ The example launches two independent replicas with a shared 512 MiB Xavier CPU c
        xavier_cache_bytes=512 * 1024**2,
    )
 
-Xavier publishes complete 64-token BF16 KV pages and restores matching prefixes in another replica through actor RPC. Partial pages and the final prompt token are computed locally. The shared cache uses bounded storage and LRU eviction; transfers currently use synchronous CPU staging.
+Xavier publishes complete 64-token BF16 KV pages and restores matching prefixes in another replica. Partial pages and the final prompt token are computed locally. The shared cache uses bounded storage and LRU eviction; :ref:`xavier-trt-llm` describes how pages are transferred.
 
-Shared caching and same-engine P/D require TP=PP=CP=1, BF16 weights and KV, and disabled chunked prefill and overlap scheduling. Quantization, hybrid attention, multimodal input, LoRA, speculative decoding and ``cache_salt`` are not supported in these configurations. Ordinary replicas support :ref:`speculative_decoding` with NGram or Draft/Target. For supported cross-engine P/D combinations, see :ref:`user_guide_pd_separation`.
+Same-engine P/D requires TP=PP=CP=1. Shared caching also accepts TP>1 with ``tensorrt-llm>=1.4.0rc3,<1.5``; see :ref:`xavier-trt-llm`. Both require BF16 weights and KV, and disabled chunked prefill and overlap scheduling. Quantization, hybrid attention, multimodal input, LoRA, speculative decoding and ``cache_salt`` are not supported in these configurations. Ordinary replicas support :ref:`speculative_decoding` with NGram or Draft/Target. For supported cross-engine P/D combinations, see :ref:`user_guide_pd_separation`.
 
 For same-engine P/D, set explicit prefill/decode roles in ``replica_config`` as described in :ref:`user_guide_pd_separation`. The default ``transfer_backend_type="xavier"`` uses NIXL to transfer KV pages directly between GPUs. Set ``transfer_backend_type="nixl"`` for TRT's native context/generation protocol and NIXL transport; do not also set ``enable_xavier=True``. Both paths support generation, chat, streaming and cancellation through the same Xinference API.
 

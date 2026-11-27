@@ -259,6 +259,10 @@ msgid "Before streaming starts, system-message ordering errors on strict templat
 msgstr "流式响应开始前，严格模板的系统消息顺序错误以及检测到的 vLLM 单次提示多模态数量超限会返回 HTTP 400。如果无法查询当前限制，则由工作进程执行验证。"
 
 #: ../../source/user_guide/client_api.rst
+msgid "``/v1/chat/completions`` and ``/v1/completions`` return HTTP 400 when the request body is not valid JSON, or is valid JSON but not an object, such as ``[]`` or ``null``. This check runs before a model is looked up or streaming starts. A JSON object that fails request-schema validation returns HTTP 422."
+msgstr "当请求体不是有效的 JSON，或虽是有效的 JSON 但不是对象（例如 ``[]`` 或 ``null``）时，``/v1/chat/completions`` 和 ``/v1/completions`` 会返回 HTTP 400。该检查在查找模型或开始流式响应之前进行。未通过请求模式验证的 JSON 对象会返回 HTTP 422。"
+
+#: ../../source/user_guide/client_api.rst
 msgid "For non-streaming requests, recognized context-length violations and known media or cache-salt validation errors return HTTP 400; rate-limit errors return HTTP 429. Messages describe the failure without exposing worker details. Unrecognized worker failures return HTTP 500."
 msgstr "非流式请求中，已识别的上下文长度超限，以及已知的媒体或 cache-salt 验证错误会返回 HTTP 400；限流错误会返回 HTTP 429。错误消息会说明原因，同时避免暴露工作进程的内部信息。无法识别的工作进程错误会返回 HTTP 500。"
 
@@ -270,9 +274,21 @@ msgstr "流式响应开始后，HTTP 状态保持为 200。错误通过 SSE 的 
 msgid "Chat replica affinity"
 msgstr "聊天副本会话亲和路由"
 
-#: ../../source/user_guide/client_api.rst:108
-msgid "For a model with ordinary chat replicas, send the same optional ``routing_key`` for each request in a session. Xinference prefers the last replica selected for that model, credential and key. If the replica is unavailable or at its configured request limit, Xinference tries another replica. Requests without a key use round-robin routing. The key must be a non-blank string of at most 128 characters and does not control cache isolation."
-msgstr "模型使用普通聊天副本时，可在同一会话的每个请求中发送相同的 ``routing_key``。Xinference 会优先选择该模型、凭证和路由键上一次选中的副本。如果该副本不可用或已达到配置的请求上限，Xinference 会尝试其他副本。未提供路由键的请求按轮询分配。路由键必须是长度不超过 128 个字符的非空白字符串，仅用于选副本。缓存隔离由缓存配置决定。"
+#: user_guide/client_api.rst:128
+msgid ""
+"For a model with ordinary chat replicas, send the same optional "
+"``routing_key`` for each request in a session. Xinference uses in-flight "
+"request counts and available cache information to select a replica. The last"
+" replica for the same model, credential and key breaks ties. With "
+"``priority_hint: -1`` and no explicit ``priority``, requests prefer the "
+"least loaded replica, even without a routing key. Other requests without a "
+"key use round-robin routing. The key must be a non-blank string of at most "
+"128 characters and does not control cache isolation."
+msgstr ""
+"模型使用普通聊天副本时，可在同一会话的每个请求中发送相同的可选 ``routing_key``。Xinference "
+"根据在途请求数和可用的缓存信息选择副本，同等条件下优先使用相同模型、凭证和路由键上一次选中的副本。未显式设置 ``priority`` "
+"时，``priority_hint: -1`` 会优先选择负载最低的副本，即使没有路由键。其他不带路由键的请求按轮询分配。路由键必须是长度不超过 128"
+" 个字符的非空白字符串，缓存隔离由缓存配置决定。"
 
 #: ../../source/user_guide/client_api.rst:110
 msgid "Set ``routing_key`` in ``extra_body`` with the OpenAI client or in ``generate_config`` with the Xinference client. The response from ``GET /v1/models/{model_uid}`` includes ``supports_chat_session_affinity: true`` for models that support this feature."
@@ -363,24 +379,20 @@ msgstr "无效优先级类型或超出 ``[-10000, 10000]`` 的值返回 HTTP 422
 msgid "TRT-LLM versions exposing a native ``priority`` parameter use native scheduling for ordinary and P/D replicas. Xinference defaults ``scheduler_config.waiting_queue_policy`` to ``\"priority\"`` and converts the integer scale linearly: ``-10000`` maps to ``1.0``, ``0`` to ``0.5``, and ``10000`` to ``0.0``. Older versions, including 1.2.1, reject an explicitly supplied ``priority`` with HTTP 400 for non-streaming requests, even when it is ``0``. Omit the field to keep using those versions; no shared-queue fallback is applied to TRT-LLM."
 msgstr "具有原生 ``priority`` 参数的 TRT-LLM 版本在普通副本和 P/D 副本上都使用原生调度。Xinference 默认将 ``scheduler_config.waiting_queue_policy`` 设为 ``\"priority\"``，并线性转换整数范围：``-10000`` 对应 ``1.0``，``0`` 对应 ``0.5``，``10000`` 对应 ``0.0``。包括 1.2.1 在内的旧版本会对显式传入的 ``priority`` 返回 HTTP 400（非流式请求），即使值为 ``0``。省略该字段可继续使用旧版本；TRT-LLM 不使用公共队列作为回退。"
 
-#: ../../source/user_guide/client_api.rst:114
+#: user_guide/client_api.rst:134
 msgid ""
 "With vLLM, affinity uses a positive integer ``max_num_seqs`` multiplied by "
 "the number of data-parallel ranks served by the replica as an advisory "
 "capacity. External load balancing serves one rank; hybrid load balancing "
-"counts local ranks. Invalid capacity values disable this engine-specific "
-"probe. Below this capacity, requests keep affinity and can batch. If all "
-"replicas are busy, Xinference keeps the preferred replica and its normal "
-"queueing and admission behavior. This probe counts requests, so requests "
-"with ``n > 1`` may consume more sequence slots than counted. Moving to "
-"another replica may incur prefix recomputation or KV transfer; the policy "
-"does not estimate these costs or reserve capacity."
+"counts local ranks. Invalid values disable this engine-specific capacity "
+"check. If every replica is busy, Xinference uses the preferred replica's "
+"normal admission behavior. The load counts requests, including pending "
+"reservations, so requests with ``n > 1`` may consume more sequence slots "
+"than counted."
 msgstr ""
-"使用 vLLM 时，亲和路由以正整数 ``max_num_seqs`` 乘以该副本所服务的数据并行 rank 数作为参考容量。外部负载均衡只服务一个 "
-"rank，混合负载均衡统计本地 "
-"rank。无效容量值会禁用此引擎专用探测。未达到此容量时，请求保持亲和并可进行批处理。如果所有副本都忙碌，Xinference "
-"会保留首选副本及其正常的排队和准入行为。此探测按请求计数，因此 ``n > 1`` "
-"的请求可能占用比计数更多的序列槽位。切换副本可能需要重新计算前缀或传输 KV；该策略不会估算这些成本，也不会预留容量。"
+"使用 vLLM 时，亲和路由以正整数 ``max_num_seqs`` 乘以该副本服务的数据并行 rank 数作为参考容量。外部负载均衡服务一个 "
+"rank，混合负载均衡统计本地 rank。无效数值会禁用此引擎专用的容量检查。如果所有副本都忙，Xinference "
+"按首选副本的正常准入行为处理。负载按请求数统计，包括尚未开始的预留请求。``n > 1`` 的请求可能占用比计数更多的序列槽位。"
 
 msgid "Xinference now checks client-supplied ``request_id`` values for all engines, including requests without ``priority``. IDs must be unique among active requests on a replica. After an abort, the ID is blocked for 30 seconds by default; use a fresh ID for retries, or configure ``block_duration`` in the abort request."
 msgstr "Xinference 现在会为所有引擎检查客户端传入的 ``request_id``，包括未提供 ``priority`` 的请求。同一副本上的活动请求必须使用唯一 ID。中止请求后，该 ID 默认封禁 30 秒；重试时请使用新 ID，或通过中止请求中的 ``block_duration`` 配置封禁时间。"
@@ -419,3 +431,29 @@ msgstr ""
 "的模型、生成和流式响应格式保持不变。vLLM、Transformers、MLX 和 TRT-LLM 返回适配器上限；SGLang "
 "查询其运行时。llama.cpp 从已加载服务的 ``/props`` 接口读取实际生效的每槽位 "
 "``n_ctx``，而不是用启动时的总容量除以槽位数。不提供查询接口的旧版运行时返回 ``null``。该上限不保证请求所需的内存始终可用。"
+
+msgid "Clients may send ``priority_hint: -1`` in chat requests when the running model description advertises ``supports_chat_priority``. The selected replica applies the hint through native scheduling or the Xinference priority queue. In prefill/decode deployments, both stages must support priority. An explicit ``priority`` takes precedence. Only ``/v1/chat/completions`` uses this hint. Values other than the integer ``-1`` are ignored. Anthropic Messages and OpenAI Responses ignore the hint."
+msgstr "当运行中模型的描述声明 ``supports_chat_priority`` 时，客户端可在聊天请求中发送 ``priority_hint: -1``。选中的副本通过引擎原生调度或 Xinference 优先级队列应用该提示。使用 prefill/decode 分离部署时，两个阶段均须支持优先级。显式指定的 ``priority`` 优先。 只有 ``/v1/chat/completions`` 使用该提示。整数 ``-1`` 以外的值会被忽略。Anthropic Messages 和 OpenAI Responses 接口会忽略该提示。"
+
+#: ../../source/user_guide/client_api.rst:139
+msgid "With ``stream=True``, concatenate ``delta.tool_calls[].function.arguments`` fragments by tool-call index. Wait for ``finish_reason=\"tool_calls\"`` and validate the assembled JSON before executing any tool. With ``finish_reason=\"length\"``, a call can have an ID and a name but incomplete arguments. Do not execute calls from that response."
+msgstr "使用 ``stream=True`` 时，按工具调用索引拼接 ``delta.tool_calls[].function.arguments`` 的分片。收到 ``finish_reason=\"tool_calls\"`` 并验证拼接后的 JSON 后，再执行工具。如果收到 ``finish_reason=\"length\"``，工具调用可能已有 ID 和名称，但参数仍不完整。请勿执行该响应中的工具调用。"
+
+#: user_guide/client_api.rst:136
+msgid ""
+"For text prompts using the vLLM Xavier hybrid GPU or tiered connector, "
+"Xinference can match resident GPU prefixes using the prompt tokens and "
+"``cache_salt``. A longer prefix can favor a replica that has one more "
+"request in flight. Other adapters use load and affinity when cache "
+"information is unavailable. An explicit nonzero ``priority`` preserves "
+"session affinity until the preferred replica is unavailable or full."
+msgstr ""
+"对于使用 vLLM Xavier 混合 GPU 或分层连接器的文本提示，Xinference 可按提示 token 和 ``cache_salt`` "
+"匹配仍驻留在 GPU 上的前缀。命中较长前缀时，可优先选多一个在途请求的副本。其他适配器在缓存信息不可用时依据负载和亲和选择。显式设置非零 "
+"``priority`` 时，只要首选副本仍可用且有空闲容量，就保持会话亲和。"
+
+msgid "Inline PDF attachments"
+msgstr "内联 PDF 附件"
+
+msgid "For vision-capable models, Chat Completions accepts Base64 PDF data in a user message's ``file.file_data``. Xinference renders up to 20 PDF pages per request as images, subject to the model's image limits. Install ``xinference[image]`` to enable PDF rendering."
+msgstr "对于支持视觉输入的模型，Chat Completions 接受用户消息中 ``file.file_data`` 字段里的 Base64 PDF 数据。Xinference 每个请求最多将 20 页 PDF 渲染为图片，同时遵循模型的图片输入限制。安装 ``xinference[image]`` 即可启用 PDF 渲染。"

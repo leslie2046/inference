@@ -270,6 +270,43 @@ async def relaunch_worker(
         raise HTTPException(status_code=409, detail=str(error))
 
 
+class WorkerHandoffRecoveryRequest(BaseModel):
+    ticket: str
+    target_incarnation: str
+    target_exit_verified: bool = False
+
+
+async def get_pending_worker_handoff(
+    worker_address: str, api: "RESTfulAPI" = Depends(get_api)
+) -> JSONResponse:
+    supervisor = await api._get_supervisor_ref()
+    try:
+        return JSONResponse(
+            content=await supervisor.get_pending_worker_handoff(worker_address)
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="No pending Worker handoff")
+
+
+async def recover_confirmed_worker_handoff(
+    worker_address: str,
+    body: WorkerHandoffRecoveryRequest,
+    api: "RESTfulAPI" = Depends(get_api),
+) -> JSONResponse:
+    if not body.target_exit_verified:
+        raise HTTPException(status_code=400, detail="Verify the target process exited")
+    supervisor = await api._get_supervisor_ref()
+    try:
+        result = await supervisor.recover_confirmed_worker_handoff(
+            worker_address, body.ticket, body.target_incarnation
+        )
+        return JSONResponse(content=result)
+    except (WorkerJournalError, asyncio.TimeoutError) as error:
+        raise HTTPException(status_code=503, detail=str(error))
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error))
+
+
 async def get_worker_relaunch(
     operation_id: str, api: "RESTfulAPI" = Depends(get_api)
 ) -> JSONResponse:
@@ -1674,19 +1711,27 @@ def _parse_relative_time(
         return reference_time
     m = re.fullmatch(r"now-(\d+)([mhdw])", expr)
     if m:
-        val, unit = int(m.group(1)), m.group(2)
-        delta = {
-            "m": timedelta(minutes=val),
-            "h": timedelta(hours=val),
-            "d": timedelta(days=val),
-            "w": timedelta(weeks=val),
-        }.get(unit)
-        if delta is None:
+        try:
+            val, unit = int(m.group(1)), m.group(2)
+            delta = {
+                "m": timedelta(minutes=val),
+                "h": timedelta(hours=val),
+                "d": timedelta(days=val),
+                "w": timedelta(weeks=val),
+            }.get(unit)
+            if delta is None:
+                return None
+            return reference_time - delta
+        except (ValueError, OverflowError):
+            # The offset is too large for timedelta or reaches before year 1.
             return None
-        return reference_time - delta
     # Epoch milliseconds (numeric string like "1716854400000")
     if expr.isdigit():
-        return datetime.fromtimestamp(int(expr) / 1000, tz=timezone.utc)
+        try:
+            return datetime.fromtimestamp(int(expr) / 1000, tz=timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            # Not a representable timestamp, or a non-ASCII digit int() rejects.
+            return None
     # ISO 8601 timestamp (e.g. "2026-05-28T03:00:00.000Z")
     try:
         return datetime.fromisoformat(expr.replace("Z", "+00:00"))
@@ -2353,6 +2398,18 @@ def register_routes(api: "RESTfulAPI") -> None:
     router.add_api_route(
         "/v1/workers/{worker_address}/relaunch",
         relaunch_worker,
+        methods=["POST"],
+        dependencies=([Security(auth, scopes=["admin"])] if is_auth else None),
+    )
+    router.add_api_route(
+        "/v1/workers/{worker_address}/handoff",
+        get_pending_worker_handoff,
+        methods=["GET"],
+        dependencies=([Security(auth, scopes=["admin"])] if is_auth else None),
+    )
+    router.add_api_route(
+        "/v1/workers/{worker_address}/handoff/recover",
+        recover_confirmed_worker_handoff,
         methods=["POST"],
         dependencies=([Security(auth, scopes=["admin"])] if is_auth else None),
     )

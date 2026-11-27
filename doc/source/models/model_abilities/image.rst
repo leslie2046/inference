@@ -113,28 +113,38 @@ for faster inference:
 * Krea-2-Raw (SGLang only)
 * Krea-2-Turbo (SGLang only)
 * Qwen-Image
+* Qwen-Image-2.1
+* Qwen-Image-2.1-Turbo
 * Qwen-Image-2512
 * Z-Image
 * Z-Image-Turbo
 * sd3.5-medium (vLLM only)
+
+The SGLang and vLLM engines support text-to-image only. Use ``diffusers`` for
+image-to-image generation.
 
 On the vLLM engine, models whose vllm-omni pipeline supports request-level
 batching (e.g. sd3.5-medium, Qwen-Image, FLUX.1-dev) can additionally batch
 concurrent requests on the GPU; pass ``max_num_seqs`` at launch to set the
 maximum batch size.
 
-SGLang 0.5.20 or newer also accepts concurrent image requests for native dynamic batching. Set ``batching_max_size`` and optionally ``batching_delay_ms`` at launch. For vLLM-Omni 0.28, set ``max_num_seqs``; supported pipelines can additionally use ``step_execution=true`` for experimental continuous batching. Batching is opt-in, requires compatible requests and model support, and increases GPU memory usage. Send independent API requests concurrently; ``n`` only controls the number of outputs within one request.
+SGLang 0.5.20 or newer also accepts concurrent image requests for native dynamic
+batching. Set ``batching_max_size`` and optionally ``batching_delay_ms`` at launch.
+Supported vLLM-Omni pipelines can use ``step_execution=true`` for experimental
+continuous batching. Batching is opt-in, requires compatible requests and model
+support, and increases GPU memory usage. Send independent API requests
+concurrently. The ``n`` parameter controls the number of outputs within one request.
 
-To use them, install SGLang with diffusion support via
-``pip install 'sglang[diffusion]>=0.5.20,<0.6'``, or vLLM-Omni together with a vLLM of the
-same major.minor version via ``pip install 'vllm-omni==0.28.*' 'vllm==0.28.*'``,
-then launch the model with ``--model-engine SGLang`` or
-``--model-engine vLLM``, for example:
+By default, Xinference installs the engine dependencies in a per-model virtual
+environment. For manual installs of Qwen-Image-2.1 or Qwen-Image-2.1-Turbo, use
+``pip install 'sglang[diffusion]>=0.5.21,<0.6'`` for SGLang or
+``pip install 'vllm-omni==0.32.*' 'vllm==0.32.*'`` for vLLM. Select the engine
+at launch with ``--model-engine``.
 
 .. code-block:: bash
 
-    xinference launch --model-name Z-Image-Turbo --model-type image --model-engine SGLang
-    xinference launch --model-name Z-Image-Turbo --model-type image --model-engine vLLM
+    xinference launch --model-name Qwen-Image-2.1 --model-type image --model-engine SGLang
+    xinference launch --model-name Qwen-Image-2.1 --model-type image --model-engine vLLM
 
 Note that GGUF quantization, Lightning acceleration, LoRA and controlnet are
 only available on the ``diffusers`` engine.
@@ -413,16 +423,21 @@ and significantly speeding up inference. The following models currently support 
 
 +------------------------+------------------------------------------------------------------------------------------+
 | Model                  | Supported lightning version                                                              |
-+========================+==============================================+===========================================+
++========================+==========================================================================================+
 | Qwen-Image             | 4steps-V1.0-bf16, 4steps-V1.0, 8steps-V1.0, 8steps-V1.1-bf16, 8steps-V1.1                |
 +------------------------+------------------------------------------------------------------------------------------+
 | Qwen-Image-Edit        | 4steps-V1.0-bf16, 4steps-V1.0, 8steps-V1.0-bf16, 8steps-V1.0                             |
 +------------------------+------------------------------------------------------------------------------------------+
 | Qwen-Image-Edit-2509   | 4steps-V1.0-bf16, 4steps-V1.0-fp32, 8steps-V1.0-bf16, 8steps-V1.0-fp32                   |
 +------------------------+------------------------------------------------------------------------------------------+
+| Qwen-Image-2512        | 4steps-V1.0-bf16, 4steps-V1.0-fp32                                                       |
++------------------------+------------------------------------------------------------------------------------------+
+| Qwen-Image-Edit-2511   | 4steps-V1.0-bf16, 4steps-V1.0-fp32                                                       |
++------------------------+------------------------------------------------------------------------------------------+
 
 4 steps or 8 steps refer to the inference steps (``num_inference_steps``).
-When ``lightning_version`` is specified, Xinference will automatically set the number of inference steps.
+When Lightning is active, Xinference uses the adapter's step count if the
+request omits ``num_inference_steps``.
 
 When using it, select the lightning version in the interface, or specify it via the command line.
 
@@ -434,6 +449,14 @@ Use the command line with ``--lightning_version <version>``.
 
 For those who have downloaded the lightning LoRA files themselves, you can specify them via the Lightning
 Model Path in the interface or by using the command line option ``--lightning_model_path``.
+
+After launching one of these models with a Lightning adapter on Diffusers,
+use the **Lightning** switch on the generation page for each request.
+Pass ``use_lightning=False`` in the Python client, or put
+``"use_lightning": false`` in the REST request's ``kwargs``, to use the base
+scheduler and bypass the adapter. The OpenAI-compatible image edits endpoint
+accepts ``use_lightning=false`` as a form field. Omitting the option uses the
+adapter selected at launch.
 
 For example, using ``4steps-V1.0``, the inference time is reduced from the original 34s to 3s.
 
@@ -469,6 +492,65 @@ We can try OCR API out either via cURL, or Xinference's python client:
   .. code-tab:: text output
 
     <OCR result string>
+
+Unlimited-OCR-2 with vLLM
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:ref:`Unlimited-OCR-2 <models_builtin_unlimited-ocr-2>` supports vLLM 0.34.0
+on NVIDIA CUDA GPUs with Python 3.11 or newer. Select the ``vllm`` engine and
+enable per-model virtual environments to install its dependencies separately
+from the default ``transformers`` engine.
+
+The vLLM environment pins the tested PyTorch 2.14.0, Torchvision 0.29.0,
+Transformers 5.22.2, Hugging Face Hub 2.4.0, Tokenizers 0.23.3, and
+FlashInfer Python/cubin 0.7.3 packages. CUDA 13.0 wheels come from the PyTorch
+index; ``flashinfer-cubin`` comes from FlashInfer's official wheel index.
+The Transformers engine retains its separate Transformers 4.52.1 dependency
+set and uses ``accelerate`` when ``device_map`` is configured.
+
+``flashinfer-jit-cache`` is an optional precompiled kernel cache. It is not
+required for OCR correctness. To reduce first-start kernel compilation on
+CUDA 13.0, install the matching cache in the model virtual environment::
+
+   python -m pip install "flashinfer-jit-cache==0.7.3+cu130" --extra-index-url https://flashinfer.ai/whl/cu130
+
+In CUDA containers that set ``LD_LIBRARY_PATH``, give the model virtual
+environment's CUDA/cuDNN libraries precedence over the container's older
+libraries to avoid mixing cuDNN sublibrary versions.
+
+PDF uploads are rasterized in the Xinference API process. Install
+``pypdfium2`` in that service environment, for example through
+``xinference[image]``. Installing it only in the model virtual environment
+does not enable PDF uploads.
+
+For example, download from ModelScope and launch with vLLM::
+
+   xinference launch --model-name Unlimited-OCR-2 --model-type image --model-engine vllm --download_hub modelscope
+
+Use the same OCR API shown above. Single images and lists of page images return
+one document string with the native ``<PAGE>`` and ``<BLOCK>`` markers preserved.
+The adapter adds the required ``<PAGE><image>`` prefix for each input page.
+Set ``model_size="base"`` to disable image tiling; single images use
+``model_size="gundam"`` by default. Page lists default to non-crop mode, matching
+the Transformers adapter; pass ``crop_mode=True`` to enable tiling for each page.
+
+``max_new_tokens`` or ``max_tokens`` controls the total output budget, which
+defaults to 8192 tokens per input page. The native page-count guard limits each
+page to ``max_page_tokens`` (20000 by default).
+
+Save the returned text on the client. For PDF uploads, the response contains
+the combined text from the selected pages. The vLLM engine ignores
+``save_results`` and ``save_dir``.
+
+The default image limit is 32 pages per request, subject to the model context
+length and available GPU memory. Override ``limit_mm_per_prompt`` at launch to
+change this limit.
+
+The adapter uses vLLM's offline engine. In vLLM 0.34.0, this model does not
+support pipeline or context parallelism, dual batch overlap, LoRA, speculative
+decoding, quantized weights, non-default KV cache dtypes, or KV transfer
+(including disaggregated prefill/decode). Prefix caching is disabled by vLLM.
+
 
 OvisOCR2 Usage
 ~~~~~~~~~~~~~~

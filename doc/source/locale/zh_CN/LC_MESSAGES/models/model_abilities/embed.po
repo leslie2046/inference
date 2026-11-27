@@ -121,6 +121,10 @@ msgid ""
 "when the matched model spec is GGUF."
 msgstr "``llama.cpp``：用于部署 GGUF 格式的嵌入模型；当匹配到的模型规格是 GGUF 时默认选择此引擎。"
 
+#: models/model_abilities/embed.rst:55
+msgid "For models that support ``dimensions`` with the ``sentence_transformers`` engine, send a positive integer up to the model's native embedding dimension. Invalid values return HTTP 400 for that request."
+msgstr "对于通过 ``sentence_transformers`` 引擎支持 ``dimensions`` 的模型，请传入不超过模型原生嵌入维度的正整数。传入无效值的请求会收到 HTTP 400。"
+
 #: ../../source/models/model_abilities/embed.rst:55
 msgid "Truncating input"
 msgstr "截断输入"
@@ -206,4 +210,14 @@ msgstr ""
 
 #~ msgid "Learn from an example demonstrating how to use embed API via LangChain"
 #~ msgstr "从一个示例中学习如何通过 LangChain 使用嵌入 API"
+
+#: models/model_abilities/embed.rst:69
+msgid ""
+"When vLLM or llama.cpp rejects an embedding input for exceeding its context "
+"limit, the API returns HTTP 400 for that request. If synchronous vLLM leaves"
+" work queued after a rejection, the existing engine error response applies. "
+"Engines can still truncate inputs according to their own defaults."
+msgstr ""
+"当 vLLM 或 llama.cpp 因 embedding 输入超过上下文上限而拒绝请求时，API 对该请求返回 HTTP 400。如果同步 vLLM"
+" 在拒绝后仍有任务留在队列中，则沿用引擎原有的错误响应。各引擎仍可按自身默认设置截断输入。"
 

@@ -225,6 +225,10 @@ msgid "Before streaming starts, system-message ordering errors on strict templat
 msgstr "ストリーミング開始前に、厳密なテンプレートのシステムメッセージの順序エラーや、検出された vLLM のプロンプトごとのマルチモーダル上限違反があると、HTTP 400 を返します。現在の上限を取得できない場合、検証はワーカーに委ねられます。"
 
 #: ../../source/user_guide/client_api.rst
+msgid "``/v1/chat/completions`` and ``/v1/completions`` return HTTP 400 when the request body is not valid JSON, or is valid JSON but not an object, such as ``[]`` or ``null``. This check runs before a model is looked up or streaming starts. A JSON object that fails request-schema validation returns HTTP 422."
+msgstr "リクエスト本文が有効な JSON でない場合、または有効な JSON でもオブジェクトでない場合（``[]`` や ``null`` など）、``/v1/chat/completions`` と ``/v1/completions`` は HTTP 400 を返します。このチェックは、モデルの検索やストリーミングの開始より前に行われます。リクエストスキーマの検証に失敗した JSON オブジェクトは HTTP 422 を返します。"
+
+#: ../../source/user_guide/client_api.rst
 msgid "For non-streaming requests, recognized context-length violations and known media or cache-salt validation errors return HTTP 400; rate-limit errors return HTTP 429. Messages describe the failure without exposing worker details. Unrecognized worker failures return HTTP 500."
 msgstr "非ストリーミング要求では、認識されたコンテキスト長の超過と、既知のメディアまたは cache-salt の検証エラーは HTTP 400 を返し、レート制限は HTTP 429 を返します。メッセージはワーカーの内部情報を公開せずに原因を説明します。認識できないワーカーの障害は HTTP 500 を返します。"
 
@@ -236,9 +240,22 @@ msgstr "ストリーミング応答の開始後は、HTTP ステータスは 200
 msgid "Chat replica affinity"
 msgstr "チャットレプリカのアフィニティ"
 
-#: ../../source/user_guide/client_api.rst:108
-msgid "For a model with ordinary chat replicas, send the same optional ``routing_key`` for each request in a session. Xinference prefers the last replica selected for that model, credential and key. If the replica is unavailable or at its configured request limit, Xinference tries another replica. Requests without a key use round-robin routing. The key must be a non-blank string of at most 128 characters and does not control cache isolation."
-msgstr "通常のチャットレプリカを持つモデルでは、セッション内の各リクエストに同じ任意の ``routing_key`` を指定します。Xinference は、モデル、認証情報、キーの組み合わせに対して前回選択したレプリカを優先します。レプリカが利用できない場合や設定されたリクエスト上限に達した場合は、別のレプリカを試します。キーを指定しないリクエストはラウンドロビンで振り分けます。キーは空白以外の文字を含む 128 文字以下の文字列で、キャッシュの分離には影響しません。"
+#: user_guide/client_api.rst:128
+msgid ""
+"For a model with ordinary chat replicas, send the same optional "
+"``routing_key`` for each request in a session. Xinference uses in-flight "
+"request counts and available cache information to select a replica. The last"
+" replica for the same model, credential and key breaks ties. With "
+"``priority_hint: -1`` and no explicit ``priority``, requests prefer the "
+"least loaded replica, even without a routing key. Other requests without a "
+"key use round-robin routing. The key must be a non-blank string of at most "
+"128 characters and does not control cache isolation."
+msgstr ""
+"通常のチャットレプリカを持つモデルでは、同じセッションの各リクエストに同じ任意の ``routing_key`` を指定できます。Xinference "
+"は処理中のリクエスト数と利用可能なキャッシュ情報でレプリカを選択します。同条件なら、同じモデル、認証情報、キーで最後に選んだレプリカを優先します。``priority``"
+" を明示せずに ``priority_hint: -1`` "
+"を指定すると、キーがなくても負荷が最も低いレプリカを優先します。それ以外のキーなしリクエストはラウンドロビンで配分します。キーは空白だけではない 128"
+" 文字以内の文字列で、キャッシュの分離は制御しません。"
 
 #: ../../source/user_guide/client_api.rst:110
 msgid "Set ``routing_key`` in ``extra_body`` with the OpenAI client or in ``generate_config`` with the Xinference client. The response from ``GET /v1/models/{model_uid}`` includes ``supports_chat_session_affinity: true`` for models that support this feature."
@@ -331,25 +348,20 @@ msgstr "無効な優先度の型や ``[-10000, 10000]`` の範囲外の値は HT
 msgid "TRT-LLM versions exposing a native ``priority`` parameter use native scheduling for ordinary and P/D replicas. Xinference defaults ``scheduler_config.waiting_queue_policy`` to ``\"priority\"`` and converts the integer scale linearly: ``-10000`` maps to ``1.0``, ``0`` to ``0.5``, and ``10000`` to ``0.0``. Older versions, including 1.2.1, reject an explicitly supplied ``priority`` with HTTP 400 for non-streaming requests, even when it is ``0``. Omit the field to keep using those versions; no shared-queue fallback is applied to TRT-LLM."
 msgstr "ネイティブの ``priority`` 引数を備えた TRT-LLM は、通常および P/D レプリカでネイティブのスケジューリングを使用します。Xinference は ``scheduler_config.waiting_queue_policy`` の既定値を ``\"priority\"`` に設定し、整数範囲を線形変換します。``-10000`` は ``1.0``、``0`` は ``0.5``、``10000`` は ``0.0`` に対応します。1.2.1 を含む旧版は、明示的な ``priority`` に対して、値が ``0`` でも HTTP 400（非ストリーミング要求） を返します。旧版ではこのフィールドを省略してください。TRT-LLM は共通キューにフォールバックしません。"
 
-#: ../../source/user_guide/client_api.rst:114
+#: user_guide/client_api.rst:134
 msgid ""
 "With vLLM, affinity uses a positive integer ``max_num_seqs`` multiplied by "
 "the number of data-parallel ranks served by the replica as an advisory "
 "capacity. External load balancing serves one rank; hybrid load balancing "
-"counts local ranks. Invalid capacity values disable this engine-specific "
-"probe. Below this capacity, requests keep affinity and can batch. If all "
-"replicas are busy, Xinference keeps the preferred replica and its normal "
-"queueing and admission behavior. This probe counts requests, so requests "
-"with ``n > 1`` may consume more sequence slots than counted. Moving to "
-"another replica may incur prefix recomputation or KV transfer; the policy "
-"does not estimate these costs or reserve capacity."
+"counts local ranks. Invalid values disable this engine-specific capacity "
+"check. If every replica is busy, Xinference uses the preferred replica's "
+"normal admission behavior. The load counts requests, including pending "
+"reservations, so requests with ``n > 1`` may consume more sequence slots "
+"than counted."
 msgstr ""
-"vLLM では、正の整数 ``max_num_seqs`` "
-"に、そのレプリカが処理するデータ並列ランク数を掛けた値を親和ルーティングの参考容量として使用します。外部負荷分散では 1 "
-"ランク、ハイブリッド負荷分散ではローカルランク数を数えます。無効な容量値では、このエンジン固有の判定を無効にします。容量未満ではリクエストは親和性を維持し、バッチ処理できます。すべてのレプリカがビジーなら、Xinference"
-" は優先レプリカと通常のキューおよび受付動作を維持します。この判定はリクエスト数を数えるため、``n > 1`` "
-"のリクエストは数えた以上のシーケンス枠を消費する場合があります。別のレプリカへの切り替えにはプレフィックスの再計算や KV "
-"転送が必要な場合がありますが、このポリシーはそのコストを推定せず、容量も予約しません。"
+"vLLM では、正の整数 ``max_num_seqs`` にレプリカが処理するデータ並列ランク数を乗じた値を容量の目安にします。外部負荷分散は 1 "
+"ランクを処理し、ハイブリッド負荷分散はローカルランクを数えます。無効な値ではこの容量チェックを行いません。全レプリカが使用中の場合は、優先レプリカの通常の受付処理に従います。負荷には処理中のリクエストと保留中の予約を含みます。``n"
+" > 1`` のリクエストはカウントより多くのシーケンス枠を使う場合があります。"
 
 msgid "Xinference now checks client-supplied ``request_id`` values for all engines, including requests without ``priority``. IDs must be unique among active requests on a replica. After an abort, the ID is blocked for 30 seconds by default; use a fresh ID for retries, or configure ``block_duration`` in the abort request."
 msgstr "Xinference は、``priority`` のない要求も含め、すべてのエンジンでクライアント指定の ``request_id`` を検証します。同じレプリカ上で実行中の要求には一意の ID が必要です。中止後、その ID は既定で 30 秒間ブロックされます。再試行には新しい ID を使うか、中止要求の ``block_duration`` で時間を設定してください。"
@@ -390,3 +402,30 @@ msgstr ""
 "はアダプターの上限を報告し、SGLang はランタイムに問い合わせます。llama.cpp "
 "は起動時の総容量をスロット数で割るのではなく、ロード済みサーバーの ``/props`` から実際のスロット単位の ``n_ctx`` "
 "を読み取ります。問い合わせ機能のない古いランタイムは ``null`` を返します。この上限はリクエストに必要なメモリの空きを保証しません。"
+
+msgid "Clients may send ``priority_hint: -1`` in chat requests when the running model description advertises ``supports_chat_priority``. The selected replica applies the hint through native scheduling or the Xinference priority queue. In prefill/decode deployments, both stages must support priority. An explicit ``priority`` takes precedence. Only ``/v1/chat/completions`` uses this hint. Values other than the integer ``-1`` are ignored. Anthropic Messages and OpenAI Responses ignore the hint."
+msgstr "実行中のモデルの説明に ``supports_chat_priority`` がある場合、クライアントはチャットリクエストに ``priority_hint: -1`` を指定できます。選択されたレプリカは、エンジンのスケジューラまたは Xinference の優先度キューでヒントを適用します。prefill/decode を分離した構成では、両方の段階が優先度に対応している必要があります。明示的に指定した ``priority`` が優先されます。 このヒントは ``/v1/chat/completions`` でのみ使われます。整数の ``-1`` 以外の値は無視されます。Anthropic Messages と OpenAI Responses ではこのヒントは無視されます。"
+
+#: ../../source/user_guide/client_api.rst:139
+msgid "With ``stream=True``, concatenate ``delta.tool_calls[].function.arguments`` fragments by tool-call index. Wait for ``finish_reason=\"tool_calls\"`` and validate the assembled JSON before executing any tool. With ``finish_reason=\"length\"``, a call can have an ID and a name but incomplete arguments. Do not execute calls from that response."
+msgstr "``stream=True`` の場合は、ツール呼び出しのインデックスごとに ``delta.tool_calls[].function.arguments`` の断片を連結します。``finish_reason=\"tool_calls\"`` を待ち、連結した JSON を検証してからツールを実行してください。``finish_reason=\"length\"`` の場合、呼び出しに ID と名前があっても、引数は不完全なことがあります。その応答の呼び出しは実行しないでください。"
+
+#: user_guide/client_api.rst:136
+msgid ""
+"For text prompts using the vLLM Xavier hybrid GPU or tiered connector, "
+"Xinference can match resident GPU prefixes using the prompt tokens and "
+"``cache_salt``. A longer prefix can favor a replica that has one more "
+"request in flight. Other adapters use load and affinity when cache "
+"information is unavailable. An explicit nonzero ``priority`` preserves "
+"session affinity until the preferred replica is unavailable or full."
+msgstr ""
+"vLLM の Xavier ハイブリッド GPU または階層型コネクターを使うテキストプロンプトでは、Xinference がプロンプトのトークンと "
+"``cache_salt`` から GPU 常駐プレフィックスを照合できます。長いプレフィックスがあるレプリカは、処理中のリクエストが 1 "
+"件多くても優先されることがあります。他のアダプターはキャッシュ情報がない場合、負荷とアフィニティを使います。明示的なゼロ以外の ``priority``"
+" は、優先レプリカが利用可能で空きがある間、セッションアフィニティを保ちます。"
+
+msgid "Inline PDF attachments"
+msgstr "インライン PDF 添付"
+
+msgid "For vision-capable models, Chat Completions accepts Base64 PDF data in a user message's ``file.file_data``. Xinference renders up to 20 PDF pages per request as images, subject to the model's image limits. Install ``xinference[image]`` to enable PDF rendering."
+msgstr "画像入力に対応するモデルでは、Chat Completions のユーザーメッセージの ``file.file_data`` に Base64 でエンコードした PDF を指定できます。Xinference はモデルの画像入力制限の範囲内で、リクエストごとに最大 20 ページの PDF を画像に変換します。PDF のレンダリングを有効にするには ``xinference[image]`` をインストールしてください。"
