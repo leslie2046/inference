@@ -1536,12 +1536,13 @@ def test_single_choice_allows_stream_and_tools():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [{}, {"reasoning_effort": None}])
 async def test_qwen38_without_reasoning_effort_does_not_add_template_kwargs(
-    monkeypatch,
+    monkeypatch, extra
 ):
     model, response = await _create_chat_completion_with_mock_model(
         monkeypatch,
-        {"model": "test", "messages": [{"role": "user", "content": "hi"}]},
+        {"model": "test", "messages": [{"role": "user", "content": "hi"}], **extra},
         {"model_name": "qwen3.8", "model_family": "qwen3.8"},
     )
 
@@ -1616,7 +1617,7 @@ async def test_undeclared_reasoning_effort_rejected(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", ["qwen3.8", "qwen3.8-max"])
-@pytest.mark.parametrize("effort", ["off", "high", "banana", None])
+@pytest.mark.parametrize("effort", ["off", "high", "banana"])
 async def test_qwen38_invalid_top_level_reasoning_effort_raises_400(
     monkeypatch, model_name, effort
 ):
@@ -2156,8 +2157,9 @@ async def test_deepseek_v41_openai_forces_tool_choice(
 @pytest.mark.parametrize("launch_thinking", [False, True], ids=["off", "on"])
 @pytest.mark.parametrize("requested", [None, False, True], ids=["unset", "no", "yes"])
 @pytest.mark.parametrize("endpoint", ["chat", "responses"])
-async def test_deepseek_v41_forced_tools_follow_launch_thinking(
-    monkeypatch, stream, launch_thinking, requested, endpoint
+@pytest.mark.parametrize("named", [False, True], ids=["required", "named"])
+async def test_deepseek_v41_forced_tools_disable_implicit_thinking(
+    monkeypatch, stream, launch_thinking, requested, endpoint, named
 ):
     from ...model.llm.core import chat_context_var
     from ...model.llm.reasoning_parser import ReasoningParser
@@ -2244,11 +2246,18 @@ async def test_deepseek_v41_forced_tools_follow_launch_thinking(
             "input": "What time is it?",
             "tools": [{"type": "function", "name": "time", "parameters": {}}],
         }
+    tool_choice = "required"
+    if named:
+        tool_choice = (
+            {"type": "function", "function": {"name": "time"}}
+            if endpoint == "chat"
+            else {"type": "function", "name": "time"}
+        )
     request = _DummyRequest(
         {
             "model": "deepseek",
             "stream": stream,
-            "tool_choice": "required",
+            "tool_choice": tool_choice,
             **payload,
             **thinking,
         }
@@ -2257,7 +2266,7 @@ async def test_deepseek_v41_forced_tools_follow_launch_thinking(
     request.receive = asyncio.Event().wait
     create = api.create_chat_completion if endpoint == "chat" else api.create_response
 
-    if requested or (requested is None and launch_thinking):
+    if requested:
         if endpoint == "chat":
             with pytest.raises(HTTPException, match="requires disabling") as exc:
                 await create(request)

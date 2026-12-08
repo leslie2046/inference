@@ -16,13 +16,16 @@ from typing import Any, List, Optional, Tuple, Union
 
 import torch
 
+from ....core.exceptions import InvalidModelRequestError
 from ....utils import dependency_import_guard
 from ...utils import allow_trust_remote_code
 from ..core import RerankModelFamilyV2, RerankSpecV1
 from ..nemotron import (
-    NEMOTRON_RERANK_MODEL_NAME,
+    NEMOTRON_BF16_RERANK_MODELS,
     check_nemotron_dependencies,
+    nemotron_content,
     nemotron_messages,
+    validate_nemotron_dependencies,
 )
 from ..sentence_transformers.core import SentenceTransformerRerankModel
 from ..utils import preprocess_sentence
@@ -38,13 +41,9 @@ class NemotronTransformersRerankModel(SentenceTransformerRerankModel):
     """Native sequence-classification backend with shared rerank batching/output."""
 
     def load(self):
-        from packaging.version import Version
-
+        validate_nemotron_dependencies("transformers", self.model_family.model_name)
         with dependency_import_guard("transformers"):
-            import transformers
             from transformers import AutoModelForSequenceClassification, AutoProcessor
-        if Version(transformers.__version__) < Version("5.20.0"):
-            raise ValueError("Nemotron reranker requires transformers>=5.20.0")
         self._kwargs.pop("batch_size", None)
         self._kwargs.pop("batch_interval", None)
         flash_attn = self._kwargs.pop("enable_flash_attn", False)
@@ -86,7 +85,7 @@ class NemotronTransformersRerankModel(SentenceTransformerRerankModel):
         )
         max_tokens = self.model_family.max_tokens or 32768
         if inputs["input_ids"].shape[-1] > max_tokens:
-            raise ValueError(
+            raise InvalidModelRequestError(
                 f"Nemotron reranker input exceeds {max_tokens} tokens; shorten the text or resize the image"
             )
         return inputs
@@ -94,6 +93,8 @@ class NemotronTransformersRerankModel(SentenceTransformerRerankModel):
     def _prepare_nemotron_batch_documents(
         self, documents: List[Any], query: Any, instruction: Optional[str]
     ) -> List[Any]:
+        if not documents:
+            nemotron_content(query, query=True)
         # Keep processor errors within this request before merging valid pairs.
         return [
             _TokenizedDocument(doc, self._tokenize_pair(query, doc, instruction))
@@ -144,11 +145,11 @@ class NemotronTransformersRerankModel(SentenceTransformerRerankModel):
         model_spec: RerankSpecV1,
         quantization: str,
     ) -> Union[bool, Tuple[bool, str]]:
-        if model_family.model_name != NEMOTRON_RERANK_MODEL_NAME:
+        if model_family.model_name not in NEMOTRON_BF16_RERANK_MODELS:
             return (
                 False,
-                "Transformers rerank engine supports Nemotron-3.5-Rerank-8B only",
+                "Transformers rerank engine supports Nemotron 3.5 BF16 models only",
             )
         if model_spec.model_format != "pytorch":
             return False, "Transformers rerank engine requires pytorch format"
-        return check_nemotron_dependencies("transformers")
+        return check_nemotron_dependencies("transformers", model_family.model_name)

@@ -20,6 +20,7 @@ import {
   AudioToTextPanel,
   DocumentParsingPanel,
   FirstLastFrameVideoPanel,
+  ImageToMeshPanel,
   ImageToWorldPanel,
   ImageToImagePanel,
   ImageToVideoPanel,
@@ -36,6 +37,7 @@ import {
   VideoToWorldPanel,
 } from './panels/form-panels';
 import { ResultPanels } from './panels/result-panels';
+import { decisionCapability } from './panels/decision-panel';
 import {
   EMPTY_INDEX_TTS_EMOTION_VECTOR,
   isIndexTTSEmotionModel,
@@ -49,12 +51,12 @@ import {
   fileToDataUrl,
   firstUpload,
   formatOCRPrompt,
-  isLtx25Distilled,
   numberValue,
   parseJsonObject,
   sizeFromValues,
   stringValue,
   uploadList,
+  usesFixedVideoSampling,
 } from './utils';
 import { parseScalarSeed } from './seed-utils';
 import { getSpeechOptions } from './speech-options';
@@ -124,10 +126,16 @@ const ltx25DevDefaults = {
   guidance_scale: 3,
 };
 
+const phaiM1Dimensions = { width: 768, height: 512 };
+const phaiM1DistilledDefaults = { ...ltx25DistilledDefaults, ...phaiM1Dimensions };
+const phaiM1DevDefaults = { ...ltx25DevDefaults, ...phaiM1Dimensions };
+
 function getVideoInitialValueOverrides({
   model_name,
 }: Pick<TransformContext['model'], 'model_name'>) {
-  if (isLtx25Distilled(model_name)) return ltx25DistilledDefaults;
+  if (model_name === 'Phai-M1-distilled') return phaiM1DistilledDefaults;
+  if (model_name === 'Phai-M1-dev') return phaiM1DevDefaults;
+  if (usesFixedVideoSampling(model_name)) return ltx25DistilledDefaults;
   if (model_name === 'LTX-2.5-Dev') return ltx25DevDefaults;
   return undefined;
 }
@@ -214,7 +222,7 @@ function buildMediaKwargs(
 
 function buildVideoKwargs(context: TransformContext) {
   const kwargs = buildMediaKwargs(context);
-  if (isLtx25Distilled(context.model.model_name)) {
+  if (usesFixedVideoSampling(context.model.model_name)) {
     delete kwargs.num_inference_steps;
     delete kwargs.guidance_scale;
   }
@@ -323,6 +331,7 @@ function audioEmbeddingFormData(context: TransformContext) {
 }
 
 export const CAPABILITY_CONFIGS: Partial<Record<ModelAbility, CapabilityConfig>> = {
+  [ModelAbility.Decision]: decisionCapability,
   [ModelAbility.Generate]: {
     ability: ModelAbility.Generate,
     label: 'Generate',
@@ -774,6 +783,31 @@ export const CAPABILITY_CONFIGS: Partial<Record<ModelAbility, CapabilityConfig>>
       appendCommonVideoFormData(formData, context);
       if (firstFrame) formData.append('first_frame', firstFrame.file);
       if (lastFrame) formData.append('last_frame', lastFrame.file);
+      return formData;
+    },
+  },
+  [ModelAbility.ImageToMesh]: {
+    ability: ModelAbility.ImageToMesh,
+    label: 'Image to 3D Mesh',
+    labelKey: 'launchModel.image_to_mesh',
+    icon: ImageUp,
+    requestApi: '/v1/meshes/generations',
+    initialValues: { image: [], textured: 'false' },
+    showProgress: true,
+    responseType: 'blob',
+    formPanel: ImageToMeshPanel,
+    resultPanel: ResultPanels.Universal,
+    transformValues: ({ model, modelUid, values, requestId }) => {
+      const image = firstUpload(values, 'image');
+      const formData = new FormData();
+      formData.append('model', modelUid);
+      if (image) formData.append('image', image.file);
+      if (model.supports_mesh_texture === true && values.textured === 'true') {
+        formData.append('textured', 'true');
+      }
+      appendIfPresent(formData, 'request_id', requestId);
+      appendIfPresent(formData, 'seed', parseScalarSeed(values.seed));
+      appendIfPresent(formData, 'num_inference_steps', values.num_inference_steps);
       return formData;
     },
   },

@@ -98,6 +98,7 @@ READS = (
         "get_cache_builtin_model_progress_details",
         "list_model_downloads",
         "get_instance_info",
+        "can_launch_model_uid",
         "get_replica_statuses",
         "get_instance_count",
         "get_model_reload_config",
@@ -367,7 +368,7 @@ class SupervisorControlPort:
     def restore_settings(self, payload):
         from .system_settings_store import SystemSettings, apply_system_settings
 
-        parsed = SystemSettings.from_dict(payload)
+        parsed = SystemSettings.from_legacy_dict(payload)
         self._owner._system_settings = parsed.to_dict()
         apply_system_settings(parsed)
 

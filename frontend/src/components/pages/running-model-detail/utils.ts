@@ -7,12 +7,21 @@ import type { FileUploadValue } from '@/types/common';
 import { parseImageSeeds } from './image-seed-utils';
 import { parseScalarSeed } from './seed-utils';
 
-const UNDERSCORED_PRIMARY_ABILITIES: ModelAbility[] = [ModelAbility.SpeakerEmbedding];
+const UNDERSCORED_PRIMARY_ABILITIES: ModelAbility[] = [
+  ModelAbility.SpeakerEmbedding,
+  ModelAbility.ImageToMesh,
+];
 
 export function getPrimaryModelAbilities(abilities: ModelAbility[] = []) {
   return abilities.filter(
     (ability) => !ability.includes('_') || UNDERSCORED_PRIMARY_ABILITIES.includes(ability)
   );
+}
+
+export function getDefaultModelAbility(abilities: ModelAbility[] = []) {
+  if (abilities.includes(ModelAbility.Chat)) return ModelAbility.Chat;
+  if (abilities.includes(ModelAbility.Decision)) return ModelAbility.Decision;
+  return getPrimaryModelAbilities(abilities)[0];
 }
 
 export function createId(prefix = 'item') {
@@ -44,8 +53,8 @@ export function booleanValue(value: unknown): boolean {
   return value === true;
 }
 
-export function isLtx25Distilled(modelName: string): boolean {
-  return modelName === 'LTX-2.5';
+export function usesFixedVideoSampling(modelName: string): boolean {
+  return modelName === 'LTX-2.5' || modelName === 'Phai-M1-distilled';
 }
 
 export function positiveNumber(value: unknown): number | undefined {

@@ -25,6 +25,7 @@ from .transport import (
     XAVIER_CONNECTOR,
     XAVIER_CONNECTOR_MODULE,
     XAVIER_TRANSPORT_XAVIER,
+    XAVIER_V0_VERSION_CUTOFF,
     set_xavier_transport_backend,
 )
 
@@ -164,6 +165,7 @@ class XavierEngine:
     ) -> None:
         from vllm.config import KVTransferConfig
 
+        # Xavier's snapshot schema tracks TP shards within one pipeline stage.
         if getattr(engine_args, "pipeline_parallel_size", 1) != 1:
             raise ValueError("Xavier V1 currently requires PP=1")
         if getattr(engine_args, "enable_lora", False):
@@ -335,7 +337,7 @@ class XavierEngine:
             and version.parse(VLLM_VERSION) < version.parse("0.32.0")
         ):
             raise ValueError("Xavier hybrid prefix sharing requires vLLM >= 0.32.0")
-        if version.parse(VLLM_VERSION) < version.parse("0.11.0"):
+        if version.parse(VLLM_VERSION) < XAVIER_V0_VERSION_CUTOFF:
             from .legacy_engine import XavierEngine as LegacyXavierEngine
 
             return LegacyXavierEngine.from_engine_args(
