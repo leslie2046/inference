@@ -37,7 +37,9 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -i "$PIP_INDEX" "xllamacpp" && \
     pip install -i "$PIP_INDEX" "kernels==0.14.1"
 
-RUN /opt/conda/bin/conda create -n ffmpeg-env -c conda-forge 'ffmpeg<7' -y && \
+ARG CONDA_FORGE_CHANNEL=https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud/conda-forge
+RUN /opt/conda/bin/conda create -n ffmpeg-env \
+      --override-channels -c "$CONDA_FORGE_CHANNEL" 'ffmpeg<7' -y && \
     ln -s /opt/conda/envs/ffmpeg-env/bin/ffmpeg /usr/local/bin/ffmpeg && \
     ln -s /opt/conda/envs/ffmpeg-env/bin/ffprobe /usr/local/bin/ffprobe && \
     /opt/conda/bin/conda clean --all -y
