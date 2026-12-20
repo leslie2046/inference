@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import os
+import subprocess
 from typing import Any, Dict, Optional
 
 from packaging.version import Version
@@ -68,3 +71,62 @@ def uses_direct_handoff(config: Optional[Dict[str, Any]]) -> bool:
         and config.get("gpu_cache_bytes") is not None
         and config.get("role") in {"prefill", "decode"}
     )
+
+
+def standalone_zero_budget(config: Dict[str, Any]) -> bool:
+    return (
+        config.get("world_size") == 2
+        and config.get("role") not in ("prefill", "decode")
+        and config.get("gpu_cache_bytes") == 0
+    )
+
+
+def model_has_no_recurrent_cache(python, env, model_path, options):
+    """Use vLLM's model classification without loading weights or starting NIXL."""
+    if not model_path:
+        return False
+    check = (
+        "import json, sys; from vllm.config import ModelConfig; "
+        "config = ModelConfig(model=sys.argv[1], skip_tokenizer_init=True, "
+        "**json.loads(sys.argv[2])); raise SystemExit(config.is_hybrid)"
+    )
+    config = {
+        name: options[name]
+        for name in ("hf_config_path", "hf_overrides", "config_format", "model_impl")
+        if name in options and options[name] is not None
+    }
+    try:
+        result = subprocess.run(
+            [python, "-c", check, str(model_path), json.dumps(config)],
+            env={**os.environ, **env},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, TypeError, subprocess.TimeoutExpired):
+        return False
+    # Keep the existing NIXL requirement if the configuration cannot be inspected.
+    return result.returncode == 0
+
+
+def model_supports_live_shards(python: str, env: Dict[str, str]) -> bool:
+    """Check the model interpreter before requesting a NIXL actor pool."""
+    check = (
+        "from importlib.metadata import version; "
+        "from importlib.util import find_spec; "
+        "from packaging.version import Version; "
+        "raise SystemExit(not (find_spec('nixl') is not None "
+        "and Version(version('xoscar')) >= Version('0.11.1') "
+        "and Version(version('vllm')) >= Version('0.34.0')))"
+    )
+    try:
+        result = subprocess.run(
+            [python, "-c", check],
+            env={**os.environ, **env},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0

@@ -731,7 +731,7 @@ def _isolated_hub(tmp_path, monkeypatch):
     # llama.cpp is listed for a registration only if xllamacpp is installed;
     # these tests build the engine object but never load it.
     monkeypatch.setattr(XllamaCppModel, "check_lib", classmethod(lambda cls: True))
-    hub = SimpleNamespace(downloads=[], shipped={}, interrupted=set())
+    hub = SimpleNamespace(downloads=[], filenames=[], shipped={}, interrupted=set())
 
     def download(repo_id, revision, local_dir, files):
         hub.downloads.append((repo_id, revision))
@@ -749,6 +749,9 @@ def _isolated_hub(tmp_path, monkeypatch):
         return download(repo_id, revision, local_dir, files)
 
     def file_download(repo_id, name, revision, local_dir):
+        hub.filenames.append(name)
+        if os.path.isabs(name):
+            raise ValueError(f"Expected a repository-relative filename, got {name!r}")
         root = download(repo_id, revision, local_dir, {name: f"{repo_id}@{revision}"})
         return os.path.join(root, name)
 
@@ -1299,6 +1302,8 @@ def test_gguf_cache_hit_requires_one_declared_source_for_weights_and_projector(
     # Both repositories remain declared, but their files cannot be used together.
     with pytest.raises(ValueError, match="different sources"):
         _launch_gguf("my-llm", "modelscope", multimodal_projector="mmproj.gguf")
+    local = os.path.realpath(os.path.join(cache_dir, "mmproj.gguf"))
+    assert _launch_gguf("my-llm", "modelscope", multimodal_projector=local) == cache_dir
     assert fake_hub.downloads == [
         ("org/model-a", None),
         ("org/model-a", None),
@@ -1308,6 +1313,90 @@ def test_gguf_cache_hit_requires_one_declared_source_for_weights_and_projector(
     assert _readme(cache_dir, "mmproj.gguf") == "org/model-a@None"
     with open(record_path, "rb") as fd:
         assert fd.read() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hub", ["huggingface", "modelscope"])
+@pytest.mark.parametrize("size", ["0_8", 397], ids=["single", "split"])
+async def test_cold_gguf_launch_downloads_only_hub_files(
+    fake_hub, monkeypatch, tmp_path, hub, size
+):
+    import httpx
+    from fastapi import FastAPI
+
+    from .... import constants
+    from ....api.restful_api import RESTfulAPI
+    from ...core import create_model_instance
+    from .. import llm_family
+    from ..llama_cpp.core import XllamaCppModel
+
+    monkeypatch.setattr(
+        llm_family, "check_engine_by_spec_parameters", lambda *args: XllamaCppModel
+    )
+
+    async def launch_in_process(**kwargs):
+        model = create_model_instance(**kwargs)
+        assert model._llamacpp_model_config["multimodal_projector"] == projector
+        return model.model_uid
+
+    api = RESTfulAPI.__new__(RESTfulAPI)
+    api._supervisor_ref = SimpleNamespace(launch_builtin_model=launch_in_process)
+    api._uid_to_model_name = {}
+    app = FastAPI()
+    app.add_api_route("/v1/models", api.launch_model, methods=["POST"])
+
+    weights = ["Qwen3.5-0.8B-Q4_K_M.gguf"]
+    if size == 397:
+        stem = "Q4_K_M/Qwen3.5-397B-A17B-Q4_K_M"
+        weights = [f"{stem}-{i:05d}-of-00006.gguf" for i in range(1, 7)]
+    local = tmp_path / "mmproj-BF16.gguf"
+    local.touch()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        for uid, projector, expected in (
+            ("relative", local.name, [*weights, local.name]),
+            ("absolute", str(local), weights),
+        ):
+            monkeypatch.setattr(constants, "XINFERENCE_CACHE_DIR", str(tmp_path / uid))
+            fake_hub.filenames.clear()
+            response = await client.post(
+                "/v1/models",
+                json={
+                    "model_uid": uid,
+                    "model_name": "qwen3.5",
+                    "model_engine": "llama.cpp",
+                    "model_size_in_billions": size,
+                    "model_format": "ggufv2",
+                    "quantization": "Q4_K_M",
+                    "download_hub": hub,
+                    "enable_virtual_env": False,
+                    "multimodal_projector": projector,
+                },
+            )
+            assert fake_hub.filenames == expected, response.text
+            assert response.status_code == 200, response.text
+
+
+def test_gguf_top_up_drops_stale_records_for_external_projectors(fake_hub, tmp_path):
+    import json
+
+    _register_gguf("my-llm", GGUF_A, GGUF_B)
+    cache_dir = _launch_gguf("my-llm", "huggingface")
+    manager = _gguf_manager("my-llm")
+    projector = tmp_path / "local-mmproj.gguf"
+    os.link(os.path.realpath(os.path.join(cache_dir, "a.gguf")), projector)
+    stale_key = os.path.relpath(projector, cache_dir).replace(os.sep, "/")
+    source_a = _source("huggingface", "org/model-a")
+    source_b = _source("modelscope", "org-ms/model-b")
+    # A stale outside-cache key now aliases a weight from a different source.
+    manager._record_source({"a.gguf": source_a, stale_key: source_b})
+
+    assert _launch_gguf("my-llm", "huggingface") == cache_dir
+    missing = tmp_path / "missing-mmproj.gguf"
+    _launch_gguf("my-llm", "modelscope", multimodal_projector=str(missing))
+    with open(manager._source_record_path(), encoding="utf-8") as fd:
+        assert json.load(fd) == {"a.gguf": source_a, "b.gguf": source_b}
 
 
 def test_split_gguf_cache_hit_requires_one_declared_source_for_all_shards(fake_hub):
@@ -2713,9 +2802,7 @@ def test_minicpm5_15b_a2_5b_builtin_registration(hub, model_id, revision):
     online_only = family.virtualenv.online_only_engines
     assert online_only is not None
     assert set(online_only) == {"vllm", "sglang"}
-    assert online_only["vllm"].find_links == [
-        "https://wheels.vllm.ai/f065fb601f2c29f7e8257b85334f11a819f4cbb4/cu132/vllm/"
-    ]
+    assert online_only["vllm"].find_links is None
     assert "CUDA 13.2" in online_only["vllm"].reason
     assert online_only["sglang"].find_links is None
     assert "source ZIP" in online_only["sglang"].reason
@@ -2833,7 +2920,7 @@ def test_minicpm5_moe_vllm_engine_discovery(monkeypatch):
         f for f in BUILTIN_LLM_FAMILIES if f.model_name == "MiniCPM5-15B-A2.5B"
     )
     assert family.virtualenv is not None
-    requirement = 'vllm==0.35.0rc1.dev304 ; #engine# == "vllm"'
+    requirement = 'vllm==0.35.0 ; #engine# == "vllm"'
     assert requirement in family.virtualenv.packages
     if sys.version_info < (3, 11):
         pytest.skip("MiniCPM5 MoE requires Python 3.11 or newer for vLLM")
@@ -2864,7 +2951,7 @@ def test_minicpm5_moe_vllm_engine_discovery(monkeypatch):
             family.virtualenv,
             "packages",
             [
-                package.replace("0.35.0rc1.dev304", "0.34.0")
+                package.replace("vllm==0.35.0 ;", "vllm==0.34.0 ;")
                 for package in family.virtualenv.packages
             ],
         )
@@ -2874,7 +2961,7 @@ def test_minicpm5_moe_vllm_engine_discovery(monkeypatch):
         assert unavailable is not None
         assert not isinstance(unavailable.get("vLLM"), list)
 
-    monkeypatch.setattr(vllm_core, "VLLM_VERSION", version.parse("0.35.0rc1.dev304"))
+    monkeypatch.setattr(vllm_core, "VLLM_VERSION", version.parse("0.35.0"))
     generate_engine_config_by_model_family(family, engines)
     assert "vLLM" not in engines[family.model_name]
     monkeypatch.setattr(
@@ -3022,6 +3109,25 @@ def test_spark_x2_5_builtin_families_cover_official_hubs_and_formats():
         {"type": "function", "function": {"name": "weather"}}
     ]
     assert "chat_template" not in tokenizer.calls[0][1]
+
+
+def test_deepseek_v41_flash_1214_virtualenv_engines(monkeypatch):
+    from ..llm_family import (
+        LLM_ENGINES,
+        check_engine_by_spec_parameters_with_virtual_env,
+    )
+    from ..sglang.core import SGLANGVisionModel
+    from ..vllm.core import VLLMMultiModel
+
+    name = "DeepSeek-V4.1-Flash-1214"
+    monkeypatch.setitem(LLM_ENGINES, name, {})
+    for engine, expected in (("vLLM", VLLMMultiModel), ("SGLang", SGLANGVisionModel)):
+        assert (
+            check_engine_by_spec_parameters_with_virtual_env(
+                engine, name, "fp8", 552, "fp8"
+            )
+            is expected
+        )
 
 
 def test_match_deepseek_v4_flash_0731():
@@ -4308,6 +4414,159 @@ def test_ornith_15_397b_matches_vllm_021_multimodal(monkeypatch):
         vllm_core.VLLM_SUPPORTED_MULTI_MODEL_LIST
     )
     assert vllm_core.VLLMMultiModel.match_json(family, spec, spec.quantization) is True
+
+
+@pytest.fixture
+def kimi_k31_family():
+    import xinference.model.llm as llm_pkg
+
+    llm_pkg._install()
+    return next(
+        family
+        for family in llm_pkg.BUILTIN_LLM_FAMILIES
+        if family.model_name == "Kimi-K3.1-Pro"
+    )
+
+
+def test_kimi_k31_registration(kimi_k31_family):
+    from ..transformers.core import PytorchChatModel
+    from ..utils import KIMI_K3_TOOL_CALL_FAMILY
+
+    family = kimi_k31_family
+    assert family.tool_parser == "kimi-k3"
+    assert family.model_name in KIMI_K3_TOOL_CALL_FAMILY
+    assert family.architectures == ["KimiK31ForConditionalGeneration"]
+    assert {s.model_hub for s in family.model_specs} == {"huggingface", "modelscope"}
+    for spec in family.model_specs:
+        assert spec.model_format == "pytorch"
+        assert spec.model_id == "moonshotai/Kimi-K3.1-Pro"
+        assert spec.model_metadata is not None
+        assert spec.model_metadata.num_hidden_layers == 93
+        assert spec.model_metadata.config_sha256
+        result = PytorchChatModel.match_json(family, spec, "none")
+        assert isinstance(result, tuple)
+        supported, reason = result
+        assert not supported and family.model_name in reason
+
+
+@pytest.mark.parametrize("name", ["Kimi-K3", "Kimi-K3.1-Pro"])
+def test_kimi_k3_reasoning_parser_selection(name):
+    from ..reasoning_parser import KimiK3ReasoningParser
+    from ..sglang.core import SGLANGVisionModel
+
+    model = object.__new__(SGLANGVisionModel)
+    model.model_family = match_llm(name, model_format="pytorch")
+    assert model.model_family is not None
+    model.prepare_parse_reasoning_content(reasoning_content=True)
+    assert isinstance(model.reasoning_parser, KimiK3ReasoningParser)
+
+
+@pytest.mark.parametrize("installed", ["0.34.0", "0.35.0", "0.36.0"])
+def test_kimi_k31_vllm_load_version(kimi_k31_family, monkeypatch, installed):
+    import sys
+    from types import ModuleType
+    from unittest.mock import Mock
+
+    from ..vllm import core as vl
+
+    runtime = ModuleType("vllm")
+    runtime.__version__ = installed
+    monkeypatch.setitem(sys.modules, "vllm", runtime)
+    monkeypatch.setattr(vl, "_virtual_env_allows_missing_vllm", lambda: True)
+    load = Mock()
+    monkeypatch.setattr(vl.VLLMModel, "load", load)
+    model = object.__new__(vl.VLLMMultiModel)
+    model.model_family = kimi_k31_family
+    if installed == "0.34.0":
+        with pytest.raises(ValueError, match="requires vLLM >= 0.35.0; found 0.34.0"):
+            model.load()
+        load.assert_not_called()
+    else:
+        model.load()
+        load.assert_called_once()
+
+
+def test_kimi_k31_engine_versions(kimi_k31_family, monkeypatch):
+    from ..sglang import core as sg
+    from ..vllm import core as vl
+
+    family = kimi_k31_family
+    spec = family.model_specs[0]
+    for engine in (sg.SGLANGVisionModel, vl.VLLMMultiModel):
+        monkeypatch.setattr(engine, "_has_cuda_device", staticmethod(lambda: True))
+        monkeypatch.setattr(engine, "_is_linux", staticmethod(lambda: True))
+
+    monkeypatch.setattr(sg, "_virtual_env_allows_missing_sglang", lambda: False)
+    monkeypatch.setattr(sg, "SGLANG_INSTALLED", True)
+    monkeypatch.setattr(sg, "_get_sglang_version", lambda: version.parse("0.5.23"))
+    result = sg.SGLANGVisionModel.match_json(family, spec, "none")
+    assert isinstance(result, tuple) and not result[0] and "1.0.0" in result[1]
+    monkeypatch.setattr(sg, "_get_sglang_version", lambda: version.parse("1.0.0"))
+    assert sg.SGLANGVisionModel.match_json(family, spec, "none") is True
+
+    monkeypatch.setattr(vl, "_virtual_env_allows_missing_vllm", lambda: False)
+    monkeypatch.setattr(vl, "VLLM_INSTALLED", True)
+    monkeypatch.setattr(vl, "VLLM_SUPPORTED_MULTI_MODEL_LIST", [])
+    monkeypatch.setattr(vl, "VLLM_VERSION", version.parse("0.34.0"))
+    result = vl.VLLMMultiModel.match_json(family, spec, "none")
+    assert isinstance(result, tuple) and not result[0]
+    monkeypatch.setattr(vl, "VLLM_VERSION", version.parse("0.35.0"))
+    assert vl.VLLMMultiModel.match_json(family, spec, "none") is True
+
+    packages = family.virtualenv.packages
+    assert 'sglang_dependencies ; #engine# == "sglang"' in packages
+    assert 'vllm>=0.35.0 ; #engine# == "vllm"' in packages
+    monkeypatch.setattr(vl, "VLLM_INSTALLED", False)
+    monkeypatch.setattr(vl, "VLLM_VERSION", None)
+    monkeypatch.setattr(vl, "_virtual_env_allows_missing_vllm", lambda: True)
+    assert vl.VLLMMultiModel.match_json(family, spec, "none") is True
+    monkeypatch.setattr(sg, "SGLANG_INSTALLED", False)
+    monkeypatch.setattr(sg, "_virtual_env_allows_missing_sglang", lambda: True)
+    monkeypatch.setattr(sg, "_get_sglang_version", lambda: None)
+    assert sg.SGLANGVisionModel.match_json(family, spec, "none") is True
+
+
+@pytest.mark.parametrize("cuda_version", ["12.8", "13.0"])
+def test_kimi_k31_sglang_dependencies(kimi_k31_family, cuda_version):
+    from ....core.utils import (
+        filter_virtualenv_packages_by_markers,
+        merge_virtual_env_packages,
+        normalize_sglang_kernel_packages,
+    )
+    from ....core.virtual_env_manager import expand_engine_dependency_placeholders
+
+    packages = expand_engine_dependency_placeholders(
+        kimi_k31_family.virtualenv.packages, "sglang"
+    )
+    packages = merge_virtual_env_packages(packages, None)
+    packages = filter_virtualenv_packages_by_markers(
+        packages, "sglang", cuda_version, target_sys_platform="linux"
+    )
+    packages, modern_kernel = normalize_sglang_kernel_packages(packages)
+    assert modern_kernel
+    assert "sglang-kernel==0.4.11" in packages
+    assert not any("sgl_kernel" in pkg or "sgl-kernel" in pkg for pkg in packages)
+    assert "pybase64" in packages
+    assert "sglang==1.0.0" in packages
+    assert "sglang>=0.5.6" not in packages
+    if cuda_version == "13.0":
+        assert "nvidia-cusparselt-cu13==0.8.1" in packages
+        assert "nvidia-cusparselt-cu13==0.8.0" not in packages
+
+
+def test_kimi_k31_sglang_virtualenv(kimi_k31_family, monkeypatch):
+    from ..sglang import core as sg
+
+    model = object.__new__(sg.SGLANGVisionModel)
+    model.model_family = kimi_k31_family
+    assert model._get_launch_timeout() == 3600.0
+    monkeypatch.setattr(sg, "_virtual_env_allows_missing_sglang", lambda: True)
+    monkeypatch.setattr(sg, "_get_sglang_version", lambda: version.parse("0.5.23"))
+    with pytest.raises(ValueError, match="requires SGLang >= 1.0.0"):
+        model.load()
+    monkeypatch.setattr(sg, "_get_sglang_version", lambda: version.parse("1.0.0"))
+    monkeypatch.setattr(sg.SGLANGModel, "load", lambda self: None)
+    model.load()
 
 
 def test_kimi_k3_tool_family_registration():

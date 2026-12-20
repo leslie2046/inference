@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useRef, useEffect, useCallback, useId } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { cn } from '@/lib/utils';
 import { ChevronDown, X, Check } from 'lucide-react';
@@ -53,9 +53,8 @@ export function MultiSelect({
   const [searchQuery, setSearchQuery] = useState('');
 
   const containerRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
-  const dropdownId = useId();
 
   const selectedValues = Array.isArray(value) ? value : [];
   const getPortalContainer = useCallback(() => {
@@ -67,13 +66,13 @@ export function MultiSelect({
     );
   }, []);
   const updateDropdownPosition = useCallback(() => {
-    const trigger = triggerRef.current;
+    const container = containerRef.current;
     const portalContainer = getPortalContainer();
 
-    if (!trigger || !portalContainer) return;
+    if (!container || !portalContainer) return;
 
-    const rect = trigger.getBoundingClientRect();
-    const boundaryRect = trigger.closest('[data-slot="dialog-body"]')?.getBoundingClientRect();
+    const rect = container.getBoundingClientRect();
+    const boundaryRect = container.closest('[data-slot="dialog-body"]')?.getBoundingClientRect();
     const boundaryTop = boundaryRect?.top ?? 0;
     const boundaryBottom = boundaryRect?.bottom ?? window.innerHeight;
     const spaceBelow = boundaryBottom - rect.bottom - 50;
@@ -153,6 +152,7 @@ export function MultiSelect({
 
     return option || { value: v, label: v };
   });
+  const placeholderLabel = placeholder || 'Select...';
 
   // filter
   const filteredOptions = options.filter((option) => {
@@ -177,16 +177,6 @@ export function MultiSelect({
     onChange?.(newValues);
   };
 
-  const handleRemove = (removeValue: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-
-    if (disabled) return;
-
-    const newValues = selectedValues.filter((v) => v !== removeValue);
-
-    onChange?.(newValues);
-  };
-
   const handleCreate = () => {
     if (disabled) return;
 
@@ -205,62 +195,57 @@ export function MultiSelect({
   return (
     <div ref={containerRef} className={cn('relative w-full', className)}>
       <div
-        ref={triggerRef}
-        role="combobox"
-        aria-controls={dropdownId}
-        aria-expanded={open}
-        aria-haspopup="listbox"
-        aria-disabled={disabled}
-        tabIndex={disabled ? -1 : 0}
-        onClick={toggleOpen}
-        onKeyDown={(event) => {
-          if (disabled) return;
-          if (event.key === 'Enter' || event.key === ' ' || event.key === 'ArrowDown') {
-            event.preventDefault();
-            setOpen(true);
-          }
-          if (event.key === 'Escape') {
-            setOpen(false);
-          }
-        }}
         className={cn(
-          'border-input flex min-h-9 w-full items-center justify-between rounded-md border bg-transparent px-3 py-1 text-sm outline-none transition-all',
+          'border-input relative flex min-h-9 w-full items-center justify-between rounded-md border bg-transparent px-3 py-1 text-sm transition-all',
 
           'focus-within:border-ring focus-within:ring-ring/50 focus-within:ring-[3px]',
 
           error &&
             'border-destructive focus-within:border-destructive focus-within:ring-destructive/40',
 
-          disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
+          disabled && 'cursor-not-allowed opacity-50'
         )}
       >
-        <div className="flex flex-1 items-center gap-1 overflow-hidden flex-wrap">
-          {selectedOptions.length > 0 ? (
-            selectedOptions.map((option) => (
-              <div
-                key={option.value}
-                className="flex items-center gap-1 rounded-md bg-secondary px-2 py-0.5 text-xs text-secondary-foreground"
-              >
-                <span className="truncate max-w-[200px]">{option.label}</span>
-
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  onClick={(e) => handleRemove(option.value, e)}
-                  className="hover:text-destructive transition-colors"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </div>
-            ))
-          ) : (
-            <span className="text-muted-foreground">{placeholder || 'Select...'}</span>
+        <button
+          ref={triggerRef}
+          type="button"
+          disabled={disabled}
+          aria-expanded={open}
+          aria-label={selectedOptions.map((option) => option.label).join(', ') || undefined}
+          onClick={toggleOpen}
+          className="absolute inset-0 flex w-full items-center rounded-md px-3 text-left outline-none"
+        >
+          {selectedOptions.length === 0 && (
+            <span className="text-muted-foreground">{placeholderLabel}</span>
           )}
+        </button>
+        <div className="pointer-events-none flex flex-1 flex-wrap items-center gap-1 overflow-hidden">
+          {selectedOptions.map((option) => (
+            <div
+              key={option.value}
+              className="flex items-center gap-1 rounded-md bg-secondary px-2 py-0.5 text-xs text-secondary-foreground"
+            >
+              <span className="truncate max-w-[200px]">{option.label}</span>
+
+              <button
+                type="button"
+                disabled={disabled}
+                aria-label={t('common.removeSelection', { label: option.label })}
+                onClick={() => {
+                  handleSelect(option.value);
+                  triggerRef.current?.focus();
+                }}
+                className="pointer-events-auto relative transition-colors hover:text-destructive"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          ))}
         </div>
 
         <ChevronDown
           className={cn(
-            'ml-2 h-4 w-4 flex-shrink-0 text-muted-foreground transition-transform',
+            'pointer-events-none ml-2 h-4 w-4 flex-shrink-0 text-muted-foreground transition-transform',
             open && 'rotate-180'
           )}
         />
@@ -271,10 +256,7 @@ export function MultiSelect({
         portalContainer &&
         createPortal(
           <div
-            id={dropdownId}
             ref={dropdownRef}
-            role="listbox"
-            aria-multiselectable="true"
             data-slot="select-dropdown"
             style={dropdownStyle}
             className={cn(
@@ -307,8 +289,6 @@ export function MultiSelect({
                     <button
                       key={option.value}
                       type="button"
-                      role="option"
-                      aria-selected={active}
                       onClick={() => handleSelect(option.value)}
                       className={cn(
                         'w-full rounded-[4px] px-3 py-2 text-left text-sm transition-colors',

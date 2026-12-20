@@ -137,6 +137,14 @@ continuous batching. Batching is opt-in, requires compatible requests and model
 support, and increases GPU memory usage. Send independent API requests
 concurrently. The ``n`` parameter controls the number of outputs within one request.
 
+Text-to-image models on the ``diffusers`` engine also support Xinference-managed
+continuous batching. It is enabled by default; pass ``--enable_image_batching 0``
+to disable it, and optionally tune ``batching_max_size``, ``batching_max_images``,
+``batching_max_pixels`` and ``batching_delay_ms``. The REST and
+OpenAI-compatible image APIs stay the same, and requests that cannot be batched
+safely keep using the serial path. See :ref:`user_guide_continuous_batching` for
+the batching behavior and launch examples.
+
 :ref:`MiniMax-H3-Image <models_builtin_minimax-h3-image>` supports text-to-image
 generation and editing with up to 16 ordered reference images on ``SGLang``.
 This engine requires ``sglang[diffusion]>=1.0.0,<2``. PyPI provides SGLang 1.0.0
@@ -828,7 +836,7 @@ path's. When a render finds no text *anywhere in the document*, DeepDoc
 re-renders the whole thing at three times the zoom, repeatedly, until the scale
 reaches 9 — so a request at ``zoomin=3`` may end up rendering at 9.
 
-With ``deepdoc-lib`` 0.2.2 that re-render is in practice unreachable for any
+With ``deepdoc-lib`` 0.2.2 through 0.2.6 that re-render is in practice unreachable for any
 document that renders at all — DeepDoc appends to its box list on every page,
 including an empty list for a page that yields nothing, so the
 ``len(boxes) == 0`` condition it guards on only holds when there were no pages

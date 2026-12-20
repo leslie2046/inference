@@ -597,6 +597,10 @@ const ja = {
     enableWeightCacheTip:
       '自動では、モデルの環境と設定が対応する場合に重みを保持し、それ以外は通常どおり起動します。vLLM 0.31.0+ または SGLang 0.5.21+、Linux GPU が必要で、各レプリカは単一ワーカーに配置します。有効を選ぶと対応を必須とし、無効を選ぶと使用しません。',
     recommendSetup: '実行環境の準備が必要な場合があります。',
+    recommendStrataMemory:
+      'GPU メモリが不足する場合、Strata は一部のエキスパートの重みをメインメモリに配置できます。現在の空き容量に基づく推定であり、起動時には変わる場合があります。',
+    recommendStrataSetup:
+      '起動時に、Strata が選択したワーカーでモデルを準備し、不足しているファイルをダウンロードします。',
     recommendMemory: '利用可能なメモリは未検証です。',
     recommendConfiguration: '構成を推奨',
     recommendUnavailable:
@@ -631,6 +635,7 @@ const ja = {
     docanalyzeDescription:
       'PDF または画像からテキスト、表、数式、文書構造を抽出し、構造化 JSON で返します。',
     audio2text: '音声からテキスト',
+    audio2text_streaming_only: 'ストリーミング文字起こし専用',
     speaker_embedding: '話者埋め込み',
     text2audio: 'テキストから音声',
     text2music: '音楽生成',
@@ -908,6 +913,8 @@ const ja = {
       title: 'モデルの再設定 / 更新',
       description:
         '新しい設定の準備中もモデルはサービスを継続します。レプリカは一つずつ更新されます。',
+      handoffDescription:
+        'レプリカは 1 つずつ更新されます。エンジンの置換時、新しいリクエストは、処理中のリクエストが完了して新しいエンジンが KV キャッシュを引き継ぐまで待機します。',
       replicaProgress: '更新済みレプリカ：{{completed}} / {{total}}',
       mixed: 'レプリカごとに値が異なります',
       partial:
@@ -924,12 +931,15 @@ const ja = {
       reapply: '表示中の設定を再適用',
       queued: '再読み込み待機中',
       draining: '現在のリクエストの完了を待機中',
+      exporting: 'KV キャッシュのメタデータをエクスポート中',
       loading: 'エンジンを再構築中',
       restoring: '以前の設定を復元中',
       restored: '以前の設定を復元しました。',
       python: 'Python 実行ファイル（省略可）',
       environmentHint:
         '対象環境に Xinference とモデルエンジンを事前にインストールしてください。エンジンのバージョン変更には追加の GPU メモリが必要な場合があります。',
+      handoffEnvironmentHint:
+        '移行先に Xinference をインストールしてください。同じ KV キャッシュ引き継ぎプロトコルに対応していれば、Xinference のバージョンは異なっていてもかまいません。vLLM と PyTorch は現在の環境と同じバージョンが必要です。',
       weightsRetained: 'GPU の重みを保持',
       engineSettings: 'エンジン設定',
       responseSettings: '応答オプション',
@@ -1055,6 +1065,11 @@ const ja = {
       save: '保存',
       apiExamplesDescription: '選択したモデル機能の API リクエスト例。',
       getApiKey: 'API キーを取得',
+      realtimeConnect:
+        'WebSocket で接続し、次の JSON メッセージを送信します。認証が有効な場合は、接続時に Authorization ヘッダーに Bearer トークンを指定してください。',
+      realtimeAudio:
+        'session.started を受信したら、WAV ヘッダーなしの 16 kHz モノラル PCM16（リトルエンディアン）音声をバイナリで順次送信します。最後に {"event":"input.end"} を送信すると、文字起こしの最終結果が返されます。',
+      copyWebSocketUrl: 'WebSocket URL をコピー',
       noApiExample: 'このモデル機能で利用できる API 例はありません。',
       decision: {
         stateFormat: '入力形式',
@@ -2027,6 +2042,7 @@ const ja = {
     goBack: '戻る',
     add: '追加',
     delete: '削除',
+    removeSelection: '{{label}} の選択を解除',
     edit: '編集',
     modify: '変更',
     actions: '操作',

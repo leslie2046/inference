@@ -596,6 +596,10 @@ const ko = {
     enableWeightCacheTip:
       '자동 모드에서는 모델 환경과 구성이 지원할 때 가중치를 유지하며, 지원하지 않으면 정상적으로 시작합니다. vLLM 0.31.0+ 또는 SGLang 0.5.21+, Linux GPU가 필요하며 각 복제본은 단일 워커에 배치합니다. 사용을 선택하면 지원 조건을 필수로 검사하고, 사용 안 함을 선택하면 비활성화합니다.',
     recommendSetup: '실행 환경 준비가 필요할 수 있습니다.',
+    recommendStrataMemory:
+      'GPU 메모리가 부족하면 Strata가 일부 전문가 가중치를 시스템 메모리에 저장할 수 있습니다. 현재 가용 메모리를 기준으로 추정하므로 시작 시 달라질 수 있습니다.',
+    recommendStrataSetup:
+      '시작할 때 Strata가 선택한 워커에서 모델을 준비하고 누락된 파일을 다운로드합니다。',
     recommendMemory: '사용 가능한 메모리가 확인되지 않았습니다.',
     recommendConfiguration: '구성 추천',
     recommendUnavailable:
@@ -630,6 +634,7 @@ const ko = {
     docanalyzeDescription:
       'PDF 또는 이미지에서 텍스트, 표, 수식 및 문서 구조를 추출하여 구조화된 JSON으로 반환합니다.',
     audio2text: '오디오에서 텍스트',
+    audio2text_streaming_only: '스트리밍 음성 인식 전용',
     speaker_embedding: '화자 임베딩',
     text2audio: '텍스트에서 오디오',
     text2music: '음악 생성',
@@ -903,6 +908,8 @@ const ko = {
       title: '모델 재설정 / 업그레이드',
       description:
         '새 구성을 준비하는 동안 모델은 계속 서비스합니다. 복제본은 하나씩 업데이트됩니다.',
+      handoffDescription:
+        '복제본은 하나씩 업데이트됩니다. 엔진을 교체할 때 새 요청은 기존 요청이 완료되고 새 엔진이 KV 캐시를 인계받을 때까지 대기합니다.',
       replicaProgress: '업데이트된 복제본: {{completed}} / {{total}}',
       mixed: '복제본마다 값이 다릅니다',
       partial:
@@ -919,12 +926,15 @@ const ko = {
       reapply: '표시된 설정 다시 적용',
       queued: '재로드 대기 중',
       draining: '현재 요청이 끝날 때까지 대기 중',
+      exporting: 'KV 캐시 메타데이터 내보내는 중',
       loading: '엔진 재구성 중',
       restoring: '이전 설정 복원 중',
       restored: '이전 설정이 복원되었습니다.',
       python: 'Python 실행 파일 (선택 사항)',
       environmentHint:
         '대상 환경에 Xinference와 모델 엔진이 미리 설치되어 있어야 합니다. 엔진 버전을 변경하면 추가 GPU 메모리가 필요할 수 있습니다.',
+      handoffEnvironmentHint:
+        '대상 환경에 Xinference를 설치하세요. 동일한 KV 캐시 인계 프로토콜을 지원하면 Xinference 버전은 달라도 됩니다. vLLM과 PyTorch 버전은 현재 환경과 같아야 합니다.',
       weightsRetained: 'GPU 가중치 유지',
       engineSettings: '엔진 설정',
       responseSettings: '응답 옵션',
@@ -1051,6 +1061,11 @@ const ko = {
       save: '저장',
       apiExamplesDescription: '선택한 모델 기능의 API 요청 예시입니다.',
       getApiKey: 'API 키 받기',
+      realtimeConnect:
+        'WebSocket에 연결한 후 다음 JSON 메시지를 전송하세요. 인증이 활성화된 경우 연결 시 Authorization 헤더에 Bearer 토큰을 포함하세요.',
+      realtimeAudio:
+        'session.started를 수신한 후 WAV 헤더 없이 16 kHz 모노 PCM16(리틀 엔디언) 오디오를 바이너리로 나누어 전송하세요. 마지막에 {"event":"input.end"}를 전송하면 최종 결과를 받을 수 있습니다.',
+      copyWebSocketUrl: 'WebSocket URL 복사',
       noApiExample: '이 모델 기능에 사용할 수 있는 API 예시가 없습니다.',
       decision: {
         stateFormat: '입력 형식',
@@ -2011,6 +2026,7 @@ const ko = {
     goBack: '뒤로 가기',
     add: '추가',
     delete: '삭제',
+    removeSelection: '{{label}} 선택 해제',
     edit: '수정',
     modify: '수정',
     actions: '작업',

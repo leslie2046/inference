@@ -68,6 +68,8 @@ def check_lmcache_available() -> None:
 class _LMCacheStorage:
     """The version-specific LMCache API is confined to this adapter."""
 
+    read_headroom_bytes = 0
+
     def __init__(
         self, config: dict, namespace: str, page_bytes: int, alignment: int = 1
     ):
@@ -96,6 +98,7 @@ class _LMCacheStorage:
         self._key_type = ObjectKey
         self._group_type = GroupedObjectKeys
         self._spec_type = PrefetchTaskSpec
+        self._layout_type = MemoryLayoutDesc
         self._namespace = namespace
         self._layout = MemoryLayoutDesc([torch.Size([page_bytes])], [torch.uint8])
         self._page_bytes = page_bytes
@@ -148,6 +151,20 @@ class _LMCacheStorage:
             self._remote_capacity = (
                 config["cpu_bytes"] + config["storage_bytes"]
             ) // allocation
+        prefetch_policy = "default"
+        if not config.get("_retain_prefetched_pages", True):
+            # Tensor-parallel imports keep their own pinned copies. Reclaim
+            # L2 read buffers as each batch finishes so later shards have room.
+            # Before skip_l1 was added, default already released those buffers.
+            try:
+                from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
+                    get_registered_prefetch_policies,
+                )
+            except ImportError:
+                pass
+            else:
+                if "skip_l1" in get_registered_prefetch_policies():
+                    prefetch_policy = "skip_l1"
         self.manager = StorageManager(
             StorageManagerConfig(
                 l1_manager_config=L1ManagerConfig(
@@ -159,10 +176,7 @@ class _LMCacheStorage:
                 ),
                 eviction_config=EvictionConfig("LRU"),
                 l2_adapter_config=L2AdaptersConfig([adapter]),
-                # Disk read buffers must be released after their owned copy is
-                # returned. Retaining each batch can fill L1 halfway through a
-                # long-prefix restore, before LMCache's eviction loop runs.
-                prefetch_policy="default",
+                prefetch_policy=prefetch_policy,
             )
         )
         if self._remote_keys is not None:
@@ -271,7 +285,17 @@ class _LMCacheStorage:
     def store(self, key: int, page: torch.Tensor) -> bool:
         return bool(self.store_pages([(key, [page])]))
 
-    def store_pages(self, pages: List[Tuple[int, List[HostBytes]]]) -> List[int]:
+    def _page_layout(self, page_bytes: int):
+        if page_bytes == self._page_bytes:
+            return self._layout
+        return self._layout_type([torch.Size([page_bytes])], [torch.uint8])
+
+    def store_pages(
+        self,
+        pages: List[Tuple[int, List[HostBytes]]],
+        *,
+        page_bytes: Optional[int] = None,
+    ) -> List[int]:
         """Write pages, each given as host parts that fill it back to back.
 
         Returns the keys LMCache admitted. All pages are reserved and finished
@@ -279,10 +303,11 @@ class _LMCacheStorage:
         GIL: a reservation, torch copy and finish per page held long-prefix
         stores to about 100 MB/s in the busy actor process.
         """
+        size = self._page_bytes if page_bytes is None else page_bytes
         for _, parts in pages:
             # Validate before reserving: a page must never be admitted with
             # bytes that were not written.
-            if sum(host_bytes_address(part)[1] for part in parts) != self._page_bytes:
+            if sum(host_bytes_address(part)[1] for part in parts) != size:
                 raise ValueError("Xavier LMCache page differs from its KV schema")
         admitted = []
         for key, parts in pages:
@@ -292,7 +317,7 @@ class _LMCacheStorage:
         if not admitted:
             return []
         reserved = self.manager.reserve_write(
-            [object_key for _, object_key, _, _ in admitted], self._layout
+            [object_key for _, object_key, _, _ in admitted], self._page_layout(size)
         )
         stored: List[int] = []
         written = {}
@@ -301,7 +326,7 @@ class _LMCacheStorage:
                 obj = reserved.get(object_key)
                 if obj is None:
                     continue
-                self._write_page(obj, parts)
+                self._write_page(obj, parts, size)
                 written[object_key] = obj
                 stored.append(key)
         finally:
@@ -332,12 +357,12 @@ class _LMCacheStorage:
                             self._remote_keys.pop(key, None)
         return stored
 
-    def _write_page(self, obj, parts: List[HostBytes]) -> None:
+    def _write_page(self, obj, parts: List[HostBytes], page_bytes: int) -> None:
         try:
             address, size = obj.data_ptr, obj.get_size()
         except (AttributeError, NotImplementedError):
             address = None
-        if address is not None and size == self._page_bytes:
+        if address is not None and size == page_bytes:
             write_host_bytes(address, size, parts)
             return
         # Objects without a host address are filled through their tensor.
@@ -347,11 +372,13 @@ class _LMCacheStorage:
         obj.tensor.view(torch.uint8).reshape(-1).copy_(page)
 
     def load(
-        self, keys: List[int]
+        self, keys: List[int], *, page_bytes: Optional[int] = None
     ) -> Tuple[Dict[int, torch.Tensor], Set[int], int, int]:
         object_keys = [self._key(key) for key in keys]
+        size = self._page_bytes if page_bytes is None else page_bytes
         spec = self._spec_type(
-            [self._group_type(object_keys, 0, self._layout)], fetching_policy="full"
+            [self._group_type(object_keys, 0, self._page_layout(size))],
+            fetching_policy="full",
         )
         handle = self.manager.submit_prefetch_task(spec)
         result = None
@@ -373,10 +400,26 @@ class _LMCacheStorage:
                 with self.manager.read_prefetched_results(hits) as objects:
                     if objects is not None:
                         with profile_stage("lmcache_copy_out", pages=len(hits)):
-                            copies = self._copy_out(objects)
+                            copies = self._copy_out(objects, size)
                         pages = {keys[i]: page for i, page in zip(indices, copies)}
                 if objects is not None:
                     self.manager.finish_read_prefetched(hits)
+                    if result.l2_hit_count and self.read_headroom_bytes:
+                        # LMCache can retain L2 loads until its next eviction
+                        # tick. Leave room for the next page batch, releasing
+                        # only our disk hits after copy-out. Never force locks.
+                        try:
+                            used, total = self.manager.get_l1_usage()
+                            if total - used < self.read_headroom_bytes:
+                                indices = result.l2_hit_cells[0].get_indices_list()
+                                self.manager.delete_l1_keys(
+                                    [object_keys[i] for i in indices]
+                                )
+                        except Exception:
+                            logger.debug(
+                                "Failed to release LMCache L1 pages after copy-out",
+                                exc_info=True,
+                            )
         found = result.found_cells
         absent = (
             set(keys) - {keys[i] for i in found[0].get_indices_list()}
@@ -392,7 +435,9 @@ class _LMCacheStorage:
                         self._remote_keys.move_to_end(key)
         return pages, absent, result.l1_hit_count, result.l2_hit_count
 
-    def _copy_out(self, objects) -> List[torch.Tensor]:
+    def _copy_out(
+        self, objects, page_bytes: Optional[int] = None
+    ) -> List[torch.Tensor]:
         """Owned copies of LMCache pages, in order.
 
         Chunks of pages are gathered from the locked objects' addresses in
@@ -401,7 +446,7 @@ class _LMCacheStorage:
         made long restores take tens of seconds in the busy actor process
         (see ``gather_host_rows``).
         """
-        size = self._page_bytes
+        size = self._page_bytes if page_bytes is None else page_bytes
         try:
             addresses = [obj.data_ptr for obj in objects]
             exact = all(obj.get_size() == size for obj in objects)
@@ -528,6 +573,14 @@ class LMCacheSnapshotBackend(KVSnapshotStore):
                 namespace + "-" + identity[:16],
                 self._page_bytes,
                 max(dtype.itemsize for _, dtype in self._schema.values()),
+            )
+        if (
+            self._schema.keys() == {"page"}
+            and config.get("l2_backend", "filesystem") == "filesystem"
+        ):
+            # Match read_page_snapshots' bounded batch size.
+            self._storage.read_headroom_bytes = (
+                max(1, self.capacity // 8) * allocation_bytes
             )
         self._pending: Optional[asyncio.Task] = None
         self._prefetch_idle = asyncio.Event()
@@ -672,6 +725,16 @@ class LMCacheSnapshotBackend(KVSnapshotStore):
             del self._known[victim]
             self.evicted.add(victim)
         return [key for key in accepted if key in self._known]
+
+    def can_warm_prefix(self) -> bool:
+        """Skip speculative reads when demand reads own staging or bypass L1."""
+        return (
+            self._config.get("_retain_prefetched_pages", True)
+            and not self._closing
+            and not self.leases
+            and self._pending is None
+            and self._prefetch_idle.is_set()
+        )
 
     async def prefetch(self, keys: List[int]) -> bool:
         if self._closing:

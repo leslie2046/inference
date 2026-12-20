@@ -25,14 +25,14 @@ from .core import (
     EMBEDDING_MODEL_DESCRIPTIONS,
     EmbeddingModelFamilyV2,
     generate_embedding_description,
-    get_embedding_model_descriptions,
 )
+from .core import get_embedding_model_descriptions as get_embedding_model_descriptions
 from .custom import (
     CustomEmbeddingModelFamilyV2,
     get_user_defined_embeddings,
     register_embedding,
-    unregister_embedding,
 )
+from .custom import unregister_embedding as unregister_embedding
 from .embed_family import (
     BUILTIN_EMBEDDING_MODELS,
     EMBEDDING_ENGINES,
@@ -75,9 +75,10 @@ def register_custom_model():
 
 
 def check_format_with_engine(model_format, engine):
-    if model_format in ["ggufv2"] and engine not in ["llama.cpp"]:
+    gguf_engines = ("llama.cpp", "wemm_gguf")
+    if model_format == "ggufv2" and engine not in gguf_engines:
         return False
-    if model_format not in ["ggufv2"] and engine == "llama.cpp":
+    if model_format != "ggufv2" and engine in gguf_engines:
         return False
     return True
 
@@ -201,32 +202,22 @@ def _install(*, restore_custom: bool = True):
                     generate_embedding_description(model_spec)
                 )
 
-    from .embeddinggemma2 import (
-        SentenceTransformerEmbeddingGemma2Model,
-        TransformersEmbeddingGemma2Model,
-    )
+    from .embeddinggemma2 import TransformersEmbeddingGemma2Model
     from .flag.core import FlagEmbeddingModel
     from .llama_cpp.core import XllamaCppEmbeddingModel
     from .llama_cpp.embeddinggemma2 import XllamaCppEmbeddingGemma2Model
-    from .nemotron import (
-        SentenceTransformerNemotronEmbeddingModel,
-        TransformersNemotronEmbeddingModel,
-        VLLMNemotronEmbeddingModel,
-    )
+    from .nemotron import TransformersNemotronEmbeddingModel
     from .sentence_transformers.core import SentenceTransformerEmbeddingModel
+    from .transformers.mistral import MistralEmbeddingModel
+    from .transformers.omnievie import OmniEVIEEmbeddingModel
     from .transformers.ovis_omni import OvisOmniEmbeddingModel
+    from .vllm.adapters.nemotron import VLLMNemotronEmbeddingModel
     from .vllm.core import VLLMEmbeddingModel
+    from .wemm_gguf import WeMMOmniGGUFEmbeddingModel
 
     extend_classes_once(
         SENTENCE_TRANSFORMER_CLASSES, [SentenceTransformerEmbeddingModel]
     )
-    # Specific modality-aware adapters take precedence over the generic text path.
-    if SentenceTransformerEmbeddingGemma2Model not in SENTENCE_TRANSFORMER_CLASSES:
-        SENTENCE_TRANSFORMER_CLASSES.insert(0, SentenceTransformerEmbeddingGemma2Model)
-    if SentenceTransformerNemotronEmbeddingModel not in SENTENCE_TRANSFORMER_CLASSES:
-        SENTENCE_TRANSFORMER_CLASSES.insert(
-            0, SentenceTransformerNemotronEmbeddingModel
-        )
     extend_classes_once(FLAG_EMBEDDER_CLASSES, [FlagEmbeddingModel])
     extend_classes_once(VLLM_CLASSES, [VLLMEmbeddingModel])
     if VLLMNemotronEmbeddingModel not in VLLM_CLASSES:
@@ -240,9 +231,12 @@ def _install(*, restore_custom: bool = True):
     SUPPORTED_ENGINES["flag"] = FLAG_EMBEDDER_CLASSES
     SUPPORTED_ENGINES["vllm"] = VLLM_CLASSES
     SUPPORTED_ENGINES["llama.cpp"] = LLAMA_CPP_CLASSES
+    SUPPORTED_ENGINES["wemm_gguf"] = [WeMMOmniGGUFEmbeddingModel]
     SUPPORTED_ENGINES["transformers"] = [
         TransformersEmbeddingGemma2Model,
         TransformersNemotronEmbeddingModel,
+        MistralEmbeddingModel,
+        OmniEVIEEmbeddingModel,
         OvisOmniEmbeddingModel,
     ]
 

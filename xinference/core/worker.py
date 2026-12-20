@@ -135,7 +135,7 @@ from .control_session import (
     run_worker_control_callback,
 )
 from .event import Event, EventCollectorActor, EventType
-from .exceptions import ModelNotReadyError, ModelReloadInProgress
+from .exceptions import DrainReplicaChanged, ModelNotReadyError, ModelReloadInProgress
 from .lifecycle import (
     WorkerLifecycle,
     WorkerPhase,
@@ -145,6 +145,7 @@ from .lifecycle import (
     spawn_management_task,
 )
 from .metrics import (
+    clear_replica_request_gauges,
     clear_vllm_scheduler_gauges,
     launch_metrics_export_server,
     record_metrics,
@@ -170,6 +171,7 @@ from .utils import (
     normalize_sglang_kernel_packages,
     parse_legacy_replica_model_uid,
     parse_replica_model_uid,
+    prefill_routing_enabled,
     purge_dir,
     rewrite_direct_url_packages_for_index,
     validate_cpu_only_placement,
@@ -378,6 +380,13 @@ def _make_fingerprint(
         default=str,
     )
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _model_virtual_env_path(model_name: str, engine_name: str) -> str:
+    python_version = ".".join(map(str, sys.version_info[:3]))
+    return os.path.join(
+        XINFERENCE_VIRTUAL_ENV_DIR, "v4", model_name, engine_name, python_version
+    )
 
 
 def _read_venv_setup_marker(venv_path: str) -> Optional[Dict[str, Any]]:
@@ -1264,6 +1273,7 @@ async def _kill_gpu_orphans_by_ppid(
 class ModelStatus:
     last_error: str = ""
     model_state: str = ""
+    drain_instance: str = ""
 
 
 @dataclass
@@ -1339,7 +1349,9 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         ] = None  # type: ignore
         self._pending_cache_inventory_ref = None
         self._pending_control_faults: Dict[str, Dict[str, _ControlFaultModel]] = {}
-        self._recovering_control_faults: Set[str] = set()
+        self._recovering_models_by_pool: Dict[str, Set[str]] = {}
+        # An admitted drain owns its target's teardown instead of recovery.
+        self._drained_model_terminations: Dict[str, Dict[str, str]] = {}
         self._retrying_control_faults = False
         self._progress_tracker_ref: Optional[xo.ActorRefType] = None
         self._launch_progressors: Dict[str, "Progressor"] = {}
@@ -1382,6 +1394,9 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             defaultdict(set)
         )
         self._allow_multi_replica_per_gpu = XINFERENCE_ALLOW_MULTI_REPLICA_PER_GPU
+        self._exclusive_gpu_to_model_uid: Dict[int, str] = {}
+        self._replica_memory_lock = asyncio.Lock()
+        self._pending_replica_memory: Dict[str, Tuple[List[int], int]] = {}
         self._model_uid_to_addr: Dict[str, str] = {}
         self._model_uid_to_recover_count: Dict[str, Optional[int]] = {}
         self._model_uid_to_launch_args: Dict[str, Dict] = {}
@@ -1718,15 +1733,36 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
 
     @management_operation
     async def recover_sub_pool(self, address):
-        if getattr(self, "_control_fence", None) is None:
-            return await self._recover_sub_pool(address)
-        if address in self._recovering_control_faults:
+        recovering = self.__dict__.setdefault("_recovering_models_by_pool", {})
+        if address in recovering:
             return
-        self._recovering_control_faults.add(address)
+        pending = getattr(self, "_pending_control_faults", {}).get(address, {})
+        # Teardown drops the model and address mappings before relaunch can
+        # install its launch guard. Keep the affected UIDs visible throughout.
+        recovering[address] = (
+            {
+                uid
+                for uid, current in self._model_uid_to_addr.items()
+                if current == address
+            }
+            | {
+                uid
+                for uid, addresses in self._model_uid_to_subpool_addresses.items()
+                if address in addresses
+            }
+            | pending.keys()
+        )
         try:
             return await self._recover_sub_pool(address)
         finally:
-            self._recovering_control_faults.discard(address)
+            recovering.pop(address)
+
+    def _is_model_recovering(self, model_uid: str) -> bool:
+        return any(
+            model_uid in uids for uids in self._recovering_models_by_pool.values()
+        ) or any(
+            model_uid in faults for faults in self._pending_control_faults.values()
+        )
 
     async def _recover_sub_pool(self, address):
         logger.warning("Process %s is down.", address)
@@ -1784,6 +1820,11 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             models.update({uid: address for uid in pending})
         for model_uid, addr in list(models.items()):
             if addr == address or model_uid in failed_generations:
+                if model_uid in getattr(self, "_drained_model_terminations", ()):
+                    # The admitted DELETE owns teardown of this target.
+                    if pending is not None:
+                        pending.pop(model_uid, None)
+                    continue
                 saved = pending.get(model_uid) if pending is not None else None
                 current_ref = (
                     self._model_uid_to_model.get(model_uid)
@@ -3073,6 +3114,10 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                     "instance_created_ts": created_ts,
                 }
             )
+            if prefill_routing_enabled(
+                launch_args.get("model_engine"), launch_args.get("prefill_admission")
+            ):
+                replica_states[-1]["prefill_routing"] = True
             policy = launch_args.get(
                 "_replica_autoscaling", launch_args.get("_embedding_autoscaling")
             )
@@ -3390,18 +3435,49 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         model_ref = await supervisor_ref.get_model(_model_uid)
         return await model_ref.is_vllm_backend()
 
+    def _exclusive_gpu_allocations(self) -> Dict[int, str]:
+        # Handoff restores launch arguments and device allocations. Recover
+        # exclusivity from that state without changing the handoff protocol.
+        launch_args = getattr(self, "_model_uid_to_launch_args", {})
+        exclusive = dict(getattr(self, "_exclusive_gpu_to_model_uid", {}))
+
+        def restore(device: int, model_uid: str, model_type: Optional[str]) -> None:
+            policy = launch_args.get(model_uid, {}).get("_replica_autoscaling")
+            if (
+                policy is not None
+                and (model_type or "").lower() == "llm"
+                and not policy.get("allow_gpu_sharing", False)
+            ):
+                exclusive[device] = model_uid
+
+        for index, allocated in self._gpu_to_model_uids.items():
+            for model_uid in allocated:
+                restore(
+                    index, model_uid, launch_args.get(model_uid, {}).get("model_type")
+                )
+        for index, explicit in self._user_specified_gpu_to_model_uids.items():
+            for model_uid, model_type in explicit:
+                restore(index, model_uid, model_type)
+        return exclusive
+
     @management_operation
     def allocate_devices(
-        self, model_uid: str, n_gpu: int, allowed_devices: Optional[List[int]] = None
+        self,
+        model_uid: str,
+        n_gpu: int,
+        allowed_devices: Optional[List[int]] = None,
+        require_exclusive: bool = False,
     ) -> List[int]:
         total_devices = (
             self._total_gpu_devices if allowed_devices is None else allowed_devices
         )
+        exclusive = WorkerActor._exclusive_gpu_allocations(self)
+        total_devices = [device for device in total_devices if device not in exclusive]
         if n_gpu > len(total_devices):
             raise RuntimeError("Requested GPUs exceed the number of available devices")
 
-        # If multi-replica-per-GPU is disabled, only pick currently idle GPUs.
-        if not self._allow_multi_replica_per_gpu:
+        # Exclusive launches and Workers with GPU sharing disabled use idle GPUs.
+        if require_exclusive or not self._allow_multi_replica_per_gpu:
             occupied_devices: Set[int] = set()
             for dev, model_uids in self._gpu_to_model_uids.items():
                 if model_uids:
@@ -3417,6 +3493,10 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             selected_devices = available_devices[:n_gpu]
             for dev in selected_devices:
                 self._gpu_to_model_uids[int(dev)].add(model_uid)
+            if require_exclusive:
+                self._exclusive_gpu_to_model_uid.update(
+                    dict.fromkeys(selected_devices, model_uid)
+                )
             return sorted(selected_devices)
 
         # Default: allow multi-tenant GPUs, pick least-loaded devices.
@@ -3447,6 +3527,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         model_type: str,
         gpu_idx: List[int],
         allowed_devices: Optional[List[int]] = None,
+        require_exclusive: bool = False,
     ) -> List[int]:
         """
         When user specifies the gpu_idx, allocate models on user-specified GPUs whenever possible
@@ -3461,19 +3542,27 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             raise ValueError(
                 "Requested GPUs are excluded by the worker resource policy"
             )
-        # currently just report a warning log when there are already models on these GPUs
+        exclusive = WorkerActor._exclusive_gpu_allocations(self)
         for idx in gpu_idx:
+            if idx in exclusive:
+                raise RuntimeError(f"GPU index {idx} is reserved exclusively")
+
             existing_model_uids = []
             if idx in self._gpu_to_model_uids:
                 for rep_uid in self._gpu_to_model_uids[idx]:
                     existing_model_uids.append(rep_uid)
-            if not self._allow_multi_replica_per_gpu and (
+            if (require_exclusive or not self._allow_multi_replica_per_gpu) and (
                 existing_model_uids
                 or len(self._user_specified_gpu_to_model_uids.get(idx, set())) > 0
             ):
+                reason = (
+                    "multi-replica-per-GPU is disabled"
+                    if not self._allow_multi_replica_per_gpu
+                    else "this allocation requires an exclusive GPU"
+                )
                 raise RuntimeError(
                     f"GPU index {idx} has been occupied with models: {existing_model_uids}, "
-                    f"and multi-replica-per-GPU is disabled."
+                    f"and {reason}."
                 )
 
             if existing_model_uids:
@@ -3484,6 +3573,10 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
 
         for idx in gpu_idx:
             self._user_specified_gpu_to_model_uids[idx].add((model_uid, model_type))
+        if require_exclusive:
+            self.__dict__.setdefault("_exclusive_gpu_to_model_uid", {}).update(
+                dict.fromkeys(gpu_idx, model_uid)
+            )
         return sorted(gpu_idx)
 
     def get_extension_resources(self) -> Dict[str, Any]:
@@ -3511,10 +3604,19 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         return await supervisor.get_worker_resource_policy(self.address)
 
     @log_async(logger=logger)
-    async def get_gpu_allocation_status(self) -> Dict[str, Any]:
+    async def get_gpu_allocation_status(
+        self, include_memory: bool = False
+    ) -> Dict[str, Any]:
         """Return current device allocation snapshot for scheduling/diagnostics."""
         allowed = await self._get_allowed_gpu_devices()
-        return {
+        if include_memory:
+            from ..device_utils import get_available_device
+
+            memory = await WorkerActor._replica_memory_snapshot(self)
+            device = get_available_device()
+        else:
+            memory, device = None, None
+        result = {
             "total": list(self._total_gpu_devices) if allowed is None else allowed,
             "models": {int(k): list(v) for k, v in self._gpu_to_model_uids.items()},
             "user_specified": {
@@ -3522,7 +3624,29 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                 for k, v in self._user_specified_gpu_to_model_uids.items()
             },
             "allow_multi_replica_per_gpu": self._allow_multi_replica_per_gpu,
+            "exclusive": list(WorkerActor._exclusive_gpu_allocations(self)),
         }
+        if memory is not None:
+            result.update(memory=memory, device=device)
+        return result
+
+    async def _replica_memory_snapshot(self) -> Dict[str, Any]:
+        from .model_recommendation import recommendation_memory_snapshot
+
+        # Keep the full budget until READY or cleanup. The snapshot may already
+        # reflect part of a loading process's usage, but it cannot reliably
+        # attribute that usage to a reservation, especially on shared devices.
+        # Legacy launches without a budget rely on normal engine allocation.
+        memory = await asyncio.to_thread(recommendation_memory_snapshot)
+        gpu_available = memory.get("gpu_available_mib", {})
+        for devices, mib in getattr(self, "_pending_replica_memory", {}).values():
+            if not devices and "host_available_mib" in memory:
+                memory["host_available_mib"] -= mib
+            for device in devices:
+                key = f"gpu-{device}"
+                if key in gpu_available:
+                    gpu_available[key] -= mib
+        return memory
 
     async def resolve_download_hub(
         self, download_hub: Optional[str], model_path: Optional[str] = None
@@ -3530,8 +3654,17 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         """Resolve a launch's hub using this worker's local environment."""
         return resolve_model_download_hub(download_hub, model_path)
 
+    async def resolve_decision_model_version(self, model_version: str) -> Tuple:
+        from .utils import parse_model_version
+
+        return parse_model_version(model_version, "decision")
+
     @management_cleanup
     def release_devices(self, model_uid: str):
+        getattr(self, "_pending_replica_memory", {}).pop(model_uid, None)
+        exclusive = getattr(self, "_exclusive_gpu_to_model_uid", {})
+        for device in [index for index, uid in exclusive.items() if uid == model_uid]:
+            del exclusive[device]
         for dev, model_uids in list(self._gpu_to_model_uids.items()):
             if model_uid in model_uids:
                 model_uids.remove(model_uid)
@@ -3676,6 +3809,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         n_gpu: Optional[Union[int, str]] = "auto",
         gpu_idx: Optional[List[int]] = None,
         env: Optional[Dict[str, str]] = None,
+        require_exclusive_gpu: bool = False,
     ) -> Tuple[Dict[str, str], List[str]]:
         """Reserve GPU devices for a model launch and build the sub-pool env.
 
@@ -3702,7 +3836,10 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                 # Currently, n_gpu=auto means using 1 GPU
                 gpu_cnt = n_gpu if isinstance(n_gpu, int) else 1
                 devices = self.allocate_devices(
-                    model_uid=model_uid, n_gpu=gpu_cnt, allowed_devices=allowed_devices
+                    model_uid=model_uid,
+                    n_gpu=gpu_cnt,
+                    allowed_devices=allowed_devices,
+                    require_exclusive=require_exclusive_gpu,
                 )
                 env[env_name] = ",".join([str(dev) for dev in devices])
                 logger.debug(f"GPU selected: {devices} for model {model_uid}")
@@ -3712,7 +3849,11 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         else:
             assert isinstance(gpu_idx, list)
             devices = await self.allocate_devices_with_gpu_idx(
-                model_uid, model_type, gpu_idx, allowed_devices=allowed_devices  # type: ignore
+                model_uid,
+                model_type,  # type: ignore[arg-type]
+                gpu_idx,
+                allowed_devices=allowed_devices,
+                require_exclusive=require_exclusive_gpu,
             )
             env[env_name] = ",".join([str(dev) for dev in devices])
 
@@ -3720,6 +3861,38 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         env["XINFERENCE_MODEL_UID"] = model_uid
 
         return env, [str(dev) for dev in devices]
+
+    async def _allocate_replica_with_memory(
+        self, model_uid, model_type, n_gpu, gpu_idx, env, require_exclusive, memory_mib
+    ) -> Tuple[Dict[str, str], List[str]]:
+        """Admit against a budget in MiB for each selected GPU, or for the CPU host.
+
+        Shared replicas must separately configure engine limits such as vLLM
+        gpu_memory_utilization and SGLang mem_fraction_static.
+        """
+        async with self._replica_memory_lock:
+            memory = await WorkerActor._replica_memory_snapshot(self)
+            if gpu_idx:
+                free = memory.get("gpu_available_mib", {})
+                available = [free.get(f"gpu-{device}", 0) for device in gpu_idx]
+            elif n_gpu is None:
+                available = [memory.get("host_available_mib", 0)]
+            else:
+                raise ValueError(
+                    "A memory budget requires a resolved replica placement"
+                )
+            if any(value < memory_mib for value in available):
+                raise RuntimeError("Insufficient available memory for the replica")
+            result = await self._allocate_subpool_devices(
+                model_uid,
+                model_type,
+                n_gpu=n_gpu,
+                gpu_idx=gpu_idx,
+                env=env,
+                require_exclusive_gpu=require_exclusive,
+            )
+            self._pending_replica_memory[model_uid] = (gpu_idx or [], memory_mib)
+            return result
 
     async def _spawn_subpool(
         self,
@@ -4028,7 +4201,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
 
     @log_async(logger=logger)
     async def list_model_registrations(
-        self, model_type: str, detailed: bool = False
+        self, model_type: str, detailed: bool = False, is_builtin: Optional[bool] = None
     ) -> List[Dict[str, Any]]:
         def sort_helper(item):
             assert isinstance(item["model_name"], str)
@@ -4042,6 +4215,8 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
 
             # Add built-in LLM families
             for family in BUILTIN_LLM_FAMILIES:
+                if is_builtin is False:
+                    continue
                 if detailed:
                     specs, download_hubs = self._get_spec_dicts_with_cache_status(
                         family, LLMCacheManager
@@ -4059,6 +4234,8 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
 
             # Add user-defined LLM families
             for family in get_user_defined_llm_families():
+                if is_builtin is True:
+                    continue
                 if detailed:
                     specs, download_hubs = self._get_spec_dicts_with_cache_status(
                         family, LLMCacheManager
@@ -4083,6 +4260,8 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
 
             # Add built-in embedding models
             for model_name, family_list in BUILTIN_EMBEDDING_MODELS.items():
+                if is_builtin is False:
+                    continue
                 for family in family_list:
                     if detailed:
                         specs, download_hubs = self._get_spec_dicts_with_cache_status(
@@ -4101,6 +4280,8 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
 
             # Add user-defined embedding models
             for model_spec in get_user_defined_embeddings():
+                if is_builtin is True:
+                    continue
                 if detailed:
                     specs, download_hubs = self._get_spec_dicts_with_cache_status(
                         model_spec, EmbeddingCacheManager
@@ -4127,6 +4308,8 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
 
             # Add built-in image models (BUILTIN_IMAGE_MODELS contains model_name -> families list)
             for model_name, families in BUILTIN_IMAGE_MODELS.items():
+                if is_builtin is False:
+                    continue
                 download_hubs = []
                 for family in families:
                     if family.model_hub not in download_hubs:
@@ -4146,6 +4329,8 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
 
             # Add user-defined image models
             for model_spec in get_user_defined_images():
+                if is_builtin is True:
+                    continue
                 if detailed:
                     ret.append(
                         {
@@ -4164,11 +4349,13 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             return ret
         elif model_type == "audio":
             from ..model.audio import BUILTIN_AUDIO_MODELS
+            from ..model.audio.core import get_audio_cache_manager
             from ..model.audio.custom import get_user_defined_audios
-            from ..model.cache_manager import CacheManager
 
             # Add built-in audio models (BUILTIN_AUDIO_MODELS contains model_name -> families list)
             for model_name, families in BUILTIN_AUDIO_MODELS.items():
+                if is_builtin is False:
+                    continue
                 if not families:
                     continue
                 download_hubs = []
@@ -4179,7 +4366,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                 if detailed:
                     model_specs = []
                     for family in families:
-                        audio_cache_manager = CacheManager(family)
+                        audio_cache_manager = get_audio_cache_manager(family)
                         model_specs.append(
                             {
                                 "model_format": family.model_format or "pytorch",
@@ -4213,8 +4400,10 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
 
             # Add user-defined audio models
             for model_spec in get_user_defined_audios():
+                if is_builtin is True:
+                    continue
                 if detailed:
-                    audio_cache_manager = CacheManager(model_spec)
+                    audio_cache_manager = get_audio_cache_manager(model_spec)
                     model_specs = [
                         {
                             "model_format": "pytorch",
@@ -4251,6 +4440,8 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                     for model_name, families in BUILTIN_VIDEO_MODELS.items()
                 ]
             for model_name, families in video_models:
+                if is_builtin is False:
+                    continue
                 if not families:
                     continue
                 download_hubs = []
@@ -4303,6 +4494,8 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             from ..model.world import BUILTIN_WORLD_MODELS
 
             for model_name, families in BUILTIN_WORLD_MODELS.items():
+                if is_builtin is False:
+                    continue
                 if not families:
                     continue
                 if detailed:
@@ -4334,22 +4527,29 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             ret.sort(key=sort_helper)
             return ret
         elif model_type == "decision":
-            from ..model.decision.core import BUILTIN_DECISION_MODELS
+            from ..model.decision.core import BUILTIN_DECISION_MODELS, DecisionFamily
             from ..model.decision.custom import registry
 
-            families = [items[0] for items in BUILTIN_DECISION_MODELS.values()]
-            families.extend(registry.get_custom_models())
-            return [
-                (
-                    family.registration()
-                    if detailed
-                    else {
-                        "model_name": family.model_name,
-                        "is_builtin": family.is_builtin,
-                    }
+            # List by registry membership. A refreshed catalog family can have
+            # is_builtin=False for runtime trust checks.
+            decision_models: List[Tuple[DecisionFamily, bool]] = []
+            if is_builtin is not False:
+                decision_models.extend(
+                    (items[0], True) for items in BUILTIN_DECISION_MODELS.values()
                 )
-                for family in sorted(families, key=lambda family: family.model_name)
-            ]
+            if is_builtin is not True:
+                decision_models.extend(
+                    (model, False) for model in registry.get_custom_models()
+                )
+            for model, builtin in decision_models:
+                row = (
+                    model.registration()
+                    if detailed
+                    else {"model_name": model.model_name}
+                )
+                row["is_builtin"] = builtin
+                ret.append(row)
+            return sorted(ret, key=lambda row: row["model_name"])
         elif model_type == "3d":
             from ..model.three_d.core import BUILTIN_THREE_D_MODELS, REGISTRY_LOCK
             from ..model.three_d.engine import create_three_d_cache_manager
@@ -4360,6 +4560,8 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                     for model_name, families in BUILTIN_THREE_D_MODELS.items()
                 ]
             for model_name, families in three_d_models:
+                if is_builtin is False:
+                    continue
                 if not families:
                     continue
                 if detailed:
@@ -4397,6 +4599,8 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
 
             # Add built-in rerank models (BUILTIN_RERANK_MODELS contains model_name -> family_list list)
             for model_name, family_list in BUILTIN_RERANK_MODELS.items():
+                if is_builtin is False:
+                    continue
                 for family in family_list:
                     if detailed:
                         specs, download_hubs = self._get_spec_dicts_with_cache_status(
@@ -4415,6 +4619,8 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
 
             # Add user-defined rerank models
             for model_spec in get_user_defined_reranks():
+                if is_builtin is True:
+                    continue
                 if detailed:
                     specs, download_hubs = self._get_spec_dicts_with_cache_status(
                         model_spec, RerankCacheManager
@@ -4440,6 +4646,8 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             ret = []
 
             for model_spec in get_flexible_models():
+                if is_builtin is True:
+                    continue
                 if detailed:
                     ret.append(
                         {
@@ -4592,6 +4800,13 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             return get_engine_params_by_name_with_virtual_env(
                 model_type, model_name, enable_virtual_env=enable_virtual_env
             )
+        if model_type == "image":
+            return await asyncio.to_thread(
+                get_engine_params_by_name,
+                model_type,
+                model_name,
+                enable_virtual_env=enable_virtual_env,
+            )
         return get_engine_params_by_name(
             model_type, model_name, enable_virtual_env=enable_virtual_env
         )
@@ -4648,6 +4863,8 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         launch_specs, cached_specs = set(), set()
         memory_estimates, engine_memory_estimates = {}, {}
         model_context_lengths = {}
+        strata_placements = {}
+        strata_specs = {}
         options = dict(memory_options or {})
         requested_context = options.pop("context_length", None)
         device = get_available_device()
@@ -4666,6 +4883,9 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                     if matched is None:
                         continue
                     key = spec_key(param, quant)
+                    if param["model_format"] == "strata":
+                        strata_specs[key] = matched
+                        continue
                     launch_specs.add(key)
                     model_max = getattr(matched, "context_length", None)
                     model_context_lengths[key] = model_max
@@ -4713,6 +4933,21 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                     # Do not instantiate CacheManager: its constructor mkdirs.
                     if os.path.exists(path):
                         cached_specs.add(key)
+        if strata_specs:
+            from ..model.llm.strata.core import get_strata_recommendation_placements
+
+            strata_placements = await asyncio.to_thread(
+                get_strata_recommendation_placements,
+                strata_specs,
+                device,
+                get_available_device_env_name(),
+                (
+                    _model_virtual_env_path(model_name, "strata")
+                    if effective_venv
+                    else None
+                ),
+            )
+            launch_specs.update(strata_placements)
         return {
             "model_exists": True,
             "platform": platform.system(),
@@ -4722,6 +4957,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             "enable_virtual_env": effective_venv,
             "installed_engines": installed or {},
             "model_context_lengths": model_context_lengths,
+            "strata_placements": strata_placements,
             "engines": engines or {},
             "launch_specs": launch_specs,
             "cached_specs": cached_specs,
@@ -4775,6 +5011,9 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             typed = []
             try:
                 for version in versions:
+                    if version.get("model_format") == "strata":
+                        # Strata owns these local artifacts outside the Xinference cache.
+                        continue
                     if (
                         is_batch
                         and model_type in (None, "image")
@@ -5392,7 +5631,12 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             (virtual_env_index_url and virtual_env_index_url.strip())
             or virtual_env_extra_index_urls
         )
-        if model_engine and model_engine.lower() == "llama.cpp":
+        # Native llama.cpp adapters such as R2T2 use their own extension and
+        # need the normal package indexes for their Python dependencies.
+        if (model_engine or "").lower() == "llama.cpp" and any(
+            re.match(r"xllamacpp(?![\w.-])", pkg.strip(), re.I)
+            for pkg in active_packages
+        ):
             from .virtual_env_manager import get_xllamacpp_cuda_index_url
 
             xllamacpp_index_url = get_xllamacpp_cuda_index_url(cuda_version)
@@ -5884,6 +6128,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         completion_stage: str,
         model_python_executable: Optional[str] = None,
         model_env: Optional[Dict[str, str]] = None,
+        recovery_python_executable: Optional[str] = None,
     ) -> Tuple[Any, CancellableDownloader]:
         """Download/cache model artifacts for launch and cache-only operations.
 
@@ -5918,11 +6163,23 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                 **model_kwargs,
                 "_xinference_model_python_executable": model_python_executable,
             }
+        elif model_type.lower() == "embedding":
+            # Only the interpreter selected by recovery may be inspected here.
+            # A managed environment has not installed its dependencies yet.
+            model_kwargs = {
+                **model_kwargs,
+                "_xinference_cache_only": completion_stage == "completed",
+                "_xinference_model_python_executable": recovery_python_executable,
+                "_xinference_model_env": model_env,
+            }
         elif model_type == "LLM":
             model_kwargs = {
                 **model_kwargs,
                 "_xinference_llm_selection": llm_selection(),
             }
+            if (model_engine or "").lower() == "strata":
+                # Preparation runs here, before the allocated replica process exists.
+                model_kwargs["_xinference_model_env"] = model_env
         upload_progress_task: Optional[asyncio.Task] = None
         succeeded_event = threading.Event()
         downloader = CancellableDownloader(cancelled_event=download_info.cancel_event)
@@ -5999,19 +6256,26 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             default_projector = getattr(family, "multimodal_projector", None)
             if projector is not None:
                 family.multimodal_projector = projector
-            version_info = family.to_version_info()
-            if model_type == "LLM":
-                # A model-only download or local projector shares the weight cache
-                # of the variants already declared by the selected spec.
-                spec = family.model_specs[0]
-                projectors = getattr(spec, "multimodal_projectors", None) or (
-                    default_projector,
-                )
-                if projector not in projectors:
+            if model_type == "LLM" and getattr(
+                family.model_specs[0], "multimodal_projectors", None
+            ):
+                from ..model.llm.core import generate_llm_version_info
+
+                # Match startup inventory. An external projector or model path
+                # does not complete a missing file in the managed cache.
+                version_info = [
+                    row
+                    for row in generate_llm_version_info(family)[family.model_name]
+                    if row["cache_status"]
+                ]
+            else:
+                selected_version = family.to_version_info()
+                if model_type == "LLM" and projector != default_projector:
                     version_info = [
-                        {**version_info, "multimodal_projector": name}
-                        for name in projectors
+                        {**selected_version, "multimodal_projector": default_projector}
                     ]
+                else:
+                    version_info = selected_version
             await self.update_cache_status(
                 model_name, version_info, model_type=model_type
             )
@@ -6102,6 +6366,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                     if model_path is None
                     else None
                 ),
+                cpu_only=kwargs.get("device") == "cpu",
             ).model_engine
         elif model_type.lower() == "3d":
             from ..model.three_d.core import resolve_three_d_model_engine
@@ -6269,6 +6534,38 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             )
             launch_args["model_name"] = model_name
             launch_args["model_engine"] = model_engine
+        elif model_type.lower() == "embedding":
+            from ..model.embedding.wemm_omni import is_wemm_omni_model
+
+            if is_wemm_omni_model(model_name):
+                from ..model.embedding.embed_family import (
+                    get_default_embedding_engine,
+                    match_embedding,
+                )
+                from ..model.embedding.wemm_gguf.core import (
+                    validate_wemm_gguf_launch_host,
+                )
+
+                if model_engine is None:
+                    # Resolve before naming the virtualenv and selecting its packages.
+                    resolved_hub = cast(
+                        Optional[
+                            Literal[
+                                "huggingface", "modelscope", "openmind_hub", "csghub"
+                            ]
+                        ],
+                        await asyncio.to_thread(
+                            resolve_model_download_hub, download_hub, model_path
+                        ),
+                    )
+                    spec = match_embedding(
+                        model_name, model_format, quantization, resolved_hub
+                    ).model_specs[0]
+                    model_engine = get_default_embedding_engine(
+                        model_name, spec.model_format
+                    )
+                    launch_args["model_engine"] = model_engine
+                validate_wemm_gguf_launch_host(model_engine)
         elif model_type.lower() == "world":
             from ..model.world.core import (
                 check_world_model_host,
@@ -6299,6 +6596,9 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                     if model_path is None
                     else None
                 ),
+                model_version=kwargs.get("_xinference_decision_version"),
+                cpu_only=(n_gpu is None and gpu_idx is None)
+                or kwargs.get("device") == "cpu",
             )
             model_engine = decision_spec.model_engine
             assert model_engine is not None
@@ -6324,7 +6624,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                 or (isinstance(gpu_idx, list) and len(gpu_idx) != 1)
             ):
                 raise ValueError(
-                    f"Clef Flash on {model_engine} requires one GPU per replica."
+                    f"Decision models on {model_engine} require one GPU per replica."
                 )
             # The engines run each joint-schema forward pass on one GPU.
             if (
@@ -6497,16 +6797,8 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                         validate_relaunch_options(model_python_executable)
                         enable_virtual_env = False
                     virtual_env_name = kwargs.pop("virtual_env_name", None)
-                    # Use v4 structure: .xinference/virtualenv/v4/model_name/model_engine/python_version
-                    python_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
                     engine_name = (model_engine or "default").lower()
-                    virtual_env_path = os.path.join(
-                        XINFERENCE_VIRTUAL_ENV_DIR,
-                        "v4",
-                        model_name,
-                        engine_name,
-                        python_version,
-                    )
+                    virtual_env_path = _model_virtual_env_path(model_name, engine_name)
                     create_task = asyncio.create_task(
                         asyncio.to_thread(
                             self._create_virtual_env_manager,
@@ -6559,13 +6851,38 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                     # multi-replica load balancing instead of all racing to
                     # allocate off the same stale snapshot once their prep
                     # phase finishes.
-                    subpool_alloc_env, devices = await self._allocate_subpool_devices(
-                        model_uid,
-                        model_type,
-                        n_gpu=n_gpu,
-                        gpu_idx=gpu_idx,
-                        env=subpool_envs,
+                    llm_admission = autoscaling if model_type.lower() == "llm" else None
+                    exclusive_gpu = llm_admission is not None and not llm_admission.get(
+                        "allow_gpu_sharing", False
                     )
+                    memory_mib = (
+                        llm_admission.get("memory_per_replica_mib")
+                        if llm_admission is not None
+                        else None
+                    )
+                    if memory_mib is None:
+                        subpool_alloc_env, devices = (
+                            await self._allocate_subpool_devices(
+                                model_uid,
+                                model_type,
+                                n_gpu=n_gpu,
+                                gpu_idx=gpu_idx,
+                                env=subpool_envs,
+                                require_exclusive_gpu=exclusive_gpu,
+                            )
+                        )
+                    else:
+                        subpool_alloc_env, devices = (
+                            await self._allocate_replica_with_memory(
+                                model_uid,
+                                model_type,
+                                n_gpu,
+                                gpu_idx,
+                                subpool_envs,
+                                exclusive_gpu,
+                                memory_mib,
+                            )
+                        )
                     # The model subprocess itself must not be spawned before
                     # the virtualenv is populated: the subprocess boots on
                     # the venv's python, and base libraries imported during
@@ -6602,6 +6919,14 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                         )
                         model_kwargs = kwargs.copy()
                         model_kwargs["enable_virtual_env"] = enable_virtual_env
+                        if model_type == "LLM" and engine_name == "strata":
+                            # The native installer runs on the worker before model
+                            # download. Never take its destination from launch args.
+                            model_kwargs["_xinference_strata_venv"] = (
+                                str(virtual_env_manager.env_path)
+                                if virtual_env_manager is not None
+                                else None
+                            )
                         if (
                             model_type.lower() == "video"
                             and model_engine
@@ -6802,7 +7127,9 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                                         download_hub, model_path
                                     ),
                                 )
-                                family = match_image_diffusion(model_name, image_hub)
+                                family = match_image_diffusion(
+                                    model_name, image_hub, quantization=quantization
+                                )
                                 await prepare_model_environment(
                                     family, preflight_class.engine_model_format
                                 )
@@ -6819,6 +7146,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                                     python_executable=subpool_python_path
                                     or sys.executable,
                                     env=subpool_alloc_env,
+                                    quantization=getattr(family, "quantization", None),
                                     device=preflight_config.get("device"),
                                     cpu_offload=preflight_config.get(
                                         "cpu_offload", True
@@ -6853,6 +7181,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                             completion_stage="loading",
                             model_python_executable=subpool_python_path,
                             model_env=subpool_alloc_env,
+                            recovery_python_executable=model_python_executable,
                         )
 
                         context_env = getattr(model, "_auto_yarn_env", None)
@@ -6900,17 +7229,73 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                             # the subprocess now that the virtualenv (if any)
                             # is installed.
                             pool_kwargs = {}
-                            if (
-                                xavier_config is not None
-                                and xavier_config.get("gpu_cache_bytes") is not None
-                            ):
-                                from ..model.llm.vllm.xavier.transport import (
-                                    gpu_pool_options,
+                            if xavier_config is not None:
+                                gpu_budget = xavier_config.get("gpu_cache_bytes")
+                                use_live_shards = (
+                                    gpu_budget is None
+                                    and (model_engine or "").lower() == "vllm"
+                                    and sys.platform == "linux"
+                                    and bool(
+                                        subpool_alloc_env.get("CUDA_VISIBLE_DEVICES")
+                                    )
+                                    and len(devices) > 1
+                                    and int(
+                                        model_kwargs.get("pipeline_parallel_size") or 1
+                                    )
+                                    == 1
+                                    and int(
+                                        model_kwargs.get("tensor_parallel_size")
+                                        or len(devices)
+                                    )
+                                    > 1
+                                    and (xavier_config.get("world_size") or 0) > 2
+                                    and xavier_config.get("role")
+                                    not in ("prefill", "decode")
+                                    and not xavier_config.get("cpu_prefix_cache")
                                 )
+                                if gpu_budget is not None or use_live_shards:
+                                    from ..model.llm.vllm.xavier.transport import (
+                                        gpu_pool_options,
+                                        model_has_no_recurrent_cache,
+                                        model_supports_live_shards,
+                                        standalone_zero_budget,
+                                    )
 
-                                pool_kwargs = gpu_pool_options(
-                                    self.address, subpool_alloc_env
-                                )
+                                    try:
+                                        if (
+                                            use_live_shards
+                                            and not await asyncio.to_thread(
+                                                model_supports_live_shards,
+                                                subpool_python_path or sys.executable,
+                                                subpool_alloc_env,
+                                            )
+                                        ):
+                                            raise RuntimeError(
+                                                "The model environment needs "
+                                                "vLLM >= 0.34.0 and xoscar[nixl] >= 0.11.1"
+                                            )
+                                        ordinary_single = (
+                                            (model_engine or "").lower() == "vllm"
+                                            and standalone_zero_budget(xavier_config)
+                                            and await asyncio.to_thread(
+                                                model_has_no_recurrent_cache,
+                                                subpool_python_path or sys.executable,
+                                                subpool_alloc_env,
+                                                getattr(model, "model_path", None),
+                                                model_kwargs,
+                                            )
+                                        )
+                                        if not ordinary_single:
+                                            pool_kwargs = gpu_pool_options(
+                                                self.address, subpool_alloc_env
+                                            )
+                                    except (RuntimeError, ValueError) as error:
+                                        if not use_live_shards:
+                                            raise
+                                        logger.info(
+                                            "Xavier TP GPU transport unavailable: %s",
+                                            error,
+                                        )
                             subpool_address = await self._spawn_subpool(
                                 model_uid,
                                 subpool_alloc_env,
@@ -7194,6 +7579,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                         {"model_ability": abilities},
                     )
             await self._update_model_state(model_uid, "ready")
+            getattr(self, "_pending_replica_memory", {}).pop(model_uid, None)
         except Exception:
             await WorkerActor._finish_launch_progress(
                 self, model_uid, False, progressor
@@ -7315,18 +7701,26 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         download_hub = payload.get("download_hub")
 
         if model_type == "llm":
-            from ..model.llm.llm_family import match_llm
+            from ..model.llm.llm_family import get_llm_family_by_name, match_llm
 
+            model_size_in_billions = payload.get("model_size_in_billions")
             family = match_llm(
                 model_name,
                 model_format,
-                payload.get("model_size_in_billions"),
+                model_size_in_billions,
                 quantization,
                 download_hub,
                 payload.get("model_path"),
             )
             if family is None:
-                raise ValueError(f"Model {model_name} is no longer registered")
+                if get_llm_family_by_name(model_name) is None:
+                    raise ValueError(f"Model {model_name} is no longer registered")
+                raise ValueError(
+                    f"Model {model_name} has no matching spec for "
+                    f"model_format={model_format!r}, "
+                    f"model_size_in_billions={model_size_in_billions!r}, "
+                    f"quantization={quantization!r}, download_hub={download_hub!r}."
+                )
             spec = family.model_specs[0]
         elif model_type == "embedding":
             from ..model.embedding.embed_family import match_embedding
@@ -7384,6 +7778,8 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                 download_hub=(
                     download_hub if download_hub not in ("auto", "none") else None
                 ),
+                model_version=payload.get("_xinference_decision_version"),
+                cpu_only=payload.get("device") == "cpu",
             )
         elif model_type == "3d":
             from ..model.three_d.core import match_three_d_model
@@ -7398,6 +7794,22 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         # still be downloaded and therefore must remain in the cleanup set.
         if not payload.get("model_path"):
             add_spec(spec)
+
+        if model_type == "audio":
+            from ..model.audio.confucius4_r2t2_cache import (
+                GGUF_MODEL,
+                PROCESSOR_REPO,
+                local_processor,
+            )
+
+            if (
+                model_name == GGUF_MODEL
+                and local_processor(
+                    payload.get("model_path"), payload.get("processor_path")
+                )
+                is None
+            ):
+                add_repository(spec.model_hub, PROCESSOR_REPO)
 
         if model_type == "llm":
             from ..model.llm.core import parse_bool_launch_arg
@@ -7718,8 +8130,65 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
     async def terminate_model(self, model_uid: str, is_model_die=False):
         return await self._terminate_model(model_uid, is_model_die)
 
+    def _get_ready_drain_replica(self, model_uid: str) -> ModelStatus:
+        status = self._model_uid_to_model_status.get(model_uid)
+        if (
+            model_uid not in self._model_uid_to_model
+            or model_uid in self._model_uid_launching_guard
+            or status is None
+            or status.model_state != "ready"
+            or bool(status.last_error)
+            or self._is_model_recovering(model_uid)
+        ):
+            raise DrainReplicaChanged()
+        return status
+
+    def get_drain_replica_tokens(
+        self, expected_replicas: Dict[str, xo.ActorRefType]
+    ) -> Dict[str, str]:
+        """Identify ready registrations even when actor addresses are reused."""
+        tokens = {}
+        for uid, ref in expected_replicas.items():
+            status = self._get_ready_drain_replica(uid)
+            if self._model_uid_to_model[uid] != ref:
+                raise DrainReplicaChanged()
+            if not status.drain_instance:
+                status.drain_instance = uuid.uuid4().hex
+            tokens[uid] = status.drain_instance
+        return tokens
+
+    def _check_drain_replica_tokens(self, tokens: Dict[str, str]) -> None:
+        for uid, token in tokens.items():
+            if self._get_ready_drain_replica(uid).drain_instance != token:
+                raise DrainReplicaChanged()
+
+    @management_operation
+    async def terminate_drained_model(
+        self, model_uid: str, tokens: Dict[str, str]
+    ) -> None:
+        if len(tokens) != 2 or model_uid not in tokens:
+            raise DrainReplicaChanged()
+        tokens = dict(tokens)
+
+        async def terminate() -> None:
+            # The shielded task must have its own lifecycle admission for
+            # the control-session teardown checkpoints.
+            async with self._lifecycle.operation():
+                await self._terminate_model(model_uid, drain_replica_tokens=tokens)
+
+        try:
+            await finish_before_cancelling(terminate())
+        finally:
+            if self._drained_model_terminations.get(model_uid) is tokens:
+                self._drained_model_terminations.pop(model_uid)
+
     async def _terminate_model(
-        self, model_uid: str, is_model_die=False, *, failed_launch_ref=None
+        self,
+        model_uid: str,
+        is_model_die=False,
+        *,
+        failed_launch_ref=None,
+        drain_replica_tokens: Optional[Dict[str, str]] = None,
     ):
         fence = getattr(self, "_control_fence", None)
         cleanup_ref = failed_launch_ref
@@ -7732,6 +8201,12 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                 # registration. Drain waits for it; new stale calls still fail.
                 fence.check_cleanup()
                 if self._model_uid_to_model.get(model_uid) is not cleanup_ref:
+                    if (
+                        drain_replica_tokens is not None
+                        and self._drained_model_terminations.get(model_uid)
+                        is not drain_replica_tokens
+                    ):
+                        raise DrainReplicaChanged()
                     raise ControlSessionRejected("cleanup_resource_changed")
 
         def can_report():
@@ -7745,12 +8220,14 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             return True
 
         await checkpoint()
+        if drain_replica_tokens is not None:
+            self._check_drain_replica_tokens(drain_replica_tokens)
         # Terminate model while its launching is not allow
         if model_uid in self._model_uid_launching_guard:
             raise ValueError(f"{model_uid} is launching")
         if fence is not None and failed_launch_ref is None:
             cleanup_ref = self._model_uid_to_model.get(model_uid)
-            if not is_model_die:
+            if not is_model_die and drain_replica_tokens is None:
                 # A later explicit delete supersedes a deferred crash recovery.
                 for records in self._pending_control_faults.values():
                     records.pop(model_uid, None)
@@ -7758,7 +8235,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         was_reloading = (
             model_status is not None and model_status.model_state == "reloading"
         ) or model_uid in self.__dict__.get("_model_reload_active", ())
-        if failed_launch_ref is None:
+        if failed_launch_ref is None and drain_replica_tokens is None:
             await self._update_model_state(model_uid, "stopping")
         # In special cases, if the suffix is `-rank0`, this is the Xavier's rank 0 model actor.
         if model_uid.endswith("-rank0"):
@@ -7781,7 +8258,11 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             # Report callback error can be log and ignore, should not interrupt the Process
             logger.error("report_event error: %s" % (e))
 
-        if can_report() and self._status_guard_ref is not None:
+        if (
+            drain_replica_tokens is None
+            and can_report()
+            and self._status_guard_ref is not None
+        ):
             try:
                 await self._status_guard_ref.update_instance_info(
                     origin_uid, {"status": LaunchStatus.TERMINATING.name}
@@ -7878,6 +8359,14 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
 
         try:
             await checkpoint()
+            if drain_replica_tokens is not None:
+                # Preparation yields to Worker recovery and control RPCs.
+                # Claim the exact target immediately before stopping it.
+                self._check_drain_replica_tokens(drain_replica_tokens)
+                self._drained_model_terminations[model_uid] = drain_replica_tokens
+                self._model_uid_to_model_status[model_uid].model_state = "stopping"
+                for records in self._pending_control_faults.values():
+                    records.pop(model_uid, None)
             logger.debug("Start to destroy model actor: %s", model_ref)
             if model_ref is not None and not was_reloading:
                 try:
@@ -7898,7 +8387,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                 # however the actor pool may be stuck already,
                 # thus the timeout will never be raised
                 await xo.wait_for(coro, timeout=5)
-        except ControlSessionRejected:
+        except (ControlSessionRejected, DrainReplicaChanged):
             raise
         except Exception as e:
             logger.debug(
@@ -7941,6 +8430,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             self._model_uid_to_addr.pop(model_uid, None)
             base_uid, replica_index = parse_replica_model_uid(model_uid)
             clear_vllm_scheduler_gauges(base_uid, replica_index, self.address)
+            clear_replica_request_gauges(base_uid, replica_index, self.address)
             self._model_uid_to_recover_count.pop(model_uid, None)
             self._model_uid_to_launch_args.pop(model_uid, None)
             self._model_uid_to_pid.pop(model_uid, None)
@@ -8030,6 +8520,12 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         if model_uid in self._model_uid_to_model:
             return LaunchStatus.READY.name
         return None
+
+    def get_replica_drain_status(self, model_uid: str) -> Optional[str]:
+        """Report launch status across the entire replica recovery."""
+        if self._is_model_recovering(model_uid):
+            return LaunchStatus.CREATING.name
+        return self.get_model_launch_status(model_uid)
 
     @log_async(logger=logger)
     async def list_models(self) -> Dict[str, Dict[str, Any]]:
@@ -8133,7 +8629,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         drain_timeout: float,
         python_executable: Optional[str] = None,
         operation_id: Optional[str] = None,
-    ) -> bool:
+    ) -> Union[bool, Dict[str, Any]]:
         from ..model.llm.weight_cache import HOT_RELOAD_FIELDS, ModelReloadError
 
         model_ref = self._model_uid_to_model[model_uid]
@@ -8172,6 +8668,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                 raise ModelReloadError(
                     "Model was terminated or recovered during reload"
                 )
+            result: Union[bool, Dict[str, Any]] = weights_reused
             if replacing:
                 observed = await model_ref.get_reload_status()
                 if (
@@ -8183,13 +8680,26 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                         observed.get("error", "Replacement engine exited"),
                         restored=True,
                     )
+                # Recovery can replace this actor before the first status poll.
+                # Keep the boolean reply for ordinary reloads and older actors.
+                if (
+                    observed.get("operation_id") == operation_id
+                    and observed.get("status") == "ready"
+                    and "kv_cache_reused_blocks" in observed
+                    and "kv_cache_ranks" in observed
+                ):
+                    result = {
+                        "weights_reused": weights_reused,
+                        "kv_cache_reused_blocks": observed["kv_cache_reused_blocks"],
+                        "kv_cache_ranks": observed["kv_cache_ranks"],
+                    }
             self._model_uid_to_launch_args[model_uid].update(config)
             if python_executable is not None:
                 self._model_uid_to_launch_args[model_uid][
                     "model_python_executable"
                 ] = python_executable
             self._persist_launch_args()
-            return weights_reused
+            return result
         except ModelReloadError as exc:
             if (
                 not exc.restored
@@ -8530,6 +9040,7 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             self.address, model_name
         )
         cached_models = []
+        llm_locations = set()
         engine_metadata: Dict[Tuple[str, str], Optional[Dict[str, Any]]] = {}
         discover_engines = (
             get_engine_params_by_name_with_virtual_env
@@ -8539,6 +9050,13 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
         for item in lists:
             model_name = item.get("model_name")
             model_type = item.get("model_type")
+            path = item.get("model_file_location")
+            if model_type == "LLM":
+                # The cache API lists directories shared by text and projector rows.
+                location = (model_name, item["model_version"], path)
+                if location in llm_locations:
+                    continue
+                llm_locations.add(location)
             model_engine = None
             if model_name and model_type in (
                 "LLM",
@@ -8568,21 +9086,23 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                             exc_info=True,
                         )
                 try:
-                    model_version = item["model_version"]
-                    engine_params = engine_metadata[key]
+                    match_args = (
+                        model_name,
+                        model_type,
+                        item["model_version"],
+                        engine_metadata[key],
+                    )
                     if model_type == "decision":
                         model_engine = await asyncio.to_thread(
                             get_cached_model_engines,
                             model_name,
                             model_type,
-                            model_version,
-                            engine_params,
+                            item["model_version"],
+                            engine_metadata[key],
                             enable_virtual_env=XINFERENCE_ENABLE_VIRTUAL_ENV,
                         )
                     else:
-                        model_engine = get_cached_model_engines(
-                            model_name, model_type, model_version, engine_params
-                        )
+                        model_engine = get_cached_model_engines(*match_args)
                 except Exception:
                     logger.warning(
                         "Failed to match engine metadata for cached model %s",
@@ -8602,7 +9122,6 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                 cached_model["model_hub"] = item["model_hub"]
             if "model_revision" in item:
                 cached_model["model_revision"] = item["model_revision"]
-            path = item.get("model_file_location")
             cached_model["path"] = path
             real_path = get_real_path(path)
             if real_path:
@@ -9508,21 +10027,18 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
             not xavier_config.get("cpu_prefix_cache")
             or xavier_config.get("gpu_cache_bytes") is not None
         )
+        cache_config = launch_args.get("_xavier_cache_config") or {}
+        cache_role = cache_config.get("role")
+        is_cache_pd = cache_role in ("prefill", "decode")
         supervisor_ref = await self.get_supervisor_ref(add_worker=False)
         if uses_xavier_collective:
             rank = xavier_config.get("rank")
             await supervisor_ref.call_collective_manager(
                 origin_uid, "unregister_rank", rank
             )
-        elif launch_args.get("_nixl_config") or launch_args.get(
-            "_xavier_cache_config", {}
-        ).get("role") in ("prefill", "decode"):
+        elif launch_args.get("_nixl_config") or is_cache_pd:
             await supervisor_ref.unregister_pd_replica(origin_uid, rep_model_uid)
-            cache_config = launch_args.get("_xavier_cache_config", {})
-            if (
-                cache_config.get("role") in ("prefill", "decode")
-                and "rank" in cache_config
-            ):
+            if is_cache_pd and "rank" in cache_config:
                 directory = await xo.actor_ref(
                     address=cache_config["address"], uid=cache_config["uid"]
                 )
@@ -9548,9 +10064,25 @@ class WorkerActor(WorkerHandoffMixin, xo.StatelessActor):
                 and xavier_config.get("role") in ("prefill", "decode")
             )
             or launch_args.get("_nixl_config")
-            or launch_args.get("_xavier_cache_config", {}).get("role")
-            in ("prefill", "decode")
+            or is_cache_pd
         ):
+            model_ref = self._model_uid_to_model[rep_model_uid]
+            model_engine = launch_args.get("model_engine")
+            # Mixed routers need the source engine to release TRT-LLM requests.
+            if (
+                cache_config.get("heterogeneous")
+                and cache_role == "prefill"
+                and model_engine
+            ):
+                try:
+                    await supervisor_ref.register_pd_replica(
+                        origin_uid, rep_model_uid, model_ref, model_engine=model_engine
+                    )
+                    return
+                except TypeError as exc:
+                    # Workers upgrade before the supervisor.
+                    if "unexpected keyword argument 'model_engine'" not in str(exc):
+                        raise
             await supervisor_ref.register_pd_replica(
-                origin_uid, rep_model_uid, self._model_uid_to_model[rep_model_uid]
+                origin_uid, rep_model_uid, model_ref
             )

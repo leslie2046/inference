@@ -13,6 +13,7 @@
 # limitations under the License.
 import logging
 import os
+import sys
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from packaging import version
@@ -21,18 +22,24 @@ from vllm import __version__ as VLLM_VERSION
 from vllm.engine.async_llm_engine import AsyncLLMEngine
 from vllm.usage.usage_lib import UsageContext
 
+from ..utils import get_vllm_config_hash
 from .transport import (
     XAVIER_CONNECTOR,
     XAVIER_CONNECTOR_MODULE,
     XAVIER_TRANSPORT_XAVIER,
     XAVIER_V0_VERSION_CUTOFF,
     set_xavier_transport_backend,
+    standalone_zero_budget,
 )
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
 
 logger = logging.getLogger(__name__)
+
+# vLLM uses a positive limit to enable its async KV queue. Leave admission to
+# its block allocator, which accounts for the matched prefix and reservations.
+_ASYNC_KV_QUEUE_ENABLED = sys.maxsize
 
 
 class XavierEngine:
@@ -95,20 +102,47 @@ class XavierEngine:
                     "Xavier GPU hybrid prefixes require async_scheduling=False"
                 )
             engine_args.async_scheduling = False
+            # The world size includes the coordinator at rank zero.
+            if (
+                xavier_config.get("world_size", 0) > 2
+                and cache_config is None
+                and hasattr(engine_args, "max_num_inflight_kv_loads")
+                and engine_args.max_num_inflight_kv_loads is None
+            ):
+                engine_args.max_num_inflight_kv_loads = _ASYNC_KV_QUEUE_ENABLED
             if (
                 getattr(engine_args, "prefix_match_unit", None) is None
                 and getattr(engine_args, "nnodes", 1) == 1
             ):
                 backend = getattr(engine_args, "distributed_executor_backend", None)
+                parallel = (
+                    getattr(engine_args, "tensor_parallel_size", 1)
+                    * getattr(engine_args, "pipeline_parallel_size", 1)
+                    > 1
+                )
                 executor = {
-                    None: "XavierHybridUniProcExecutor",
+                    None: (
+                        "XavierHybridMultiprocExecutor"
+                        if parallel
+                        else "XavierHybridUniProcExecutor"
+                    ),
                     "uni": "XavierHybridUniProcExecutor",
                     "mp": "XavierHybridMultiprocExecutor",
                 }.get(backend)
                 if executor is not None:
-                    engine_args.distributed_executor_backend = (
-                        f"{__package__}.prefix_executor.{executor}"
-                    )
+                    if parallel:
+                        from importlib import import_module
+
+                        # vLLM checks supports_pp before resolving a dotted
+                        # executor path. Pass the class so it sees the native
+                        # MultiprocExecutor capability inherited by our hook.
+                        engine_args.distributed_executor_backend = getattr(
+                            import_module(f"{__package__}.prefix_executor"), executor
+                        )
+                    else:
+                        engine_args.distributed_executor_backend = (
+                            f"{__package__}.prefix_executor.{executor}"
+                        )
             connectors.append(
                 dict(
                     kv_connector="XavierHybridGPUConnector",
@@ -132,7 +166,7 @@ class XavierEngine:
                                 "module_path": "xinference.model.llm.vllm.xavier.offload_tier",
                                 "address": cache_config["address"],
                                 "uid": cache_config["uid"],
-                                "model_hash": model_config.compute_hash(),
+                                "model_hash": get_vllm_config_hash(model_config),
                                 "state_dtypes": [
                                     getattr(engine_args, name, "auto")
                                     for name in (
@@ -165,9 +199,6 @@ class XavierEngine:
     ) -> None:
         from vllm.config import KVTransferConfig
 
-        # Xavier's snapshot schema tracks TP shards within one pipeline stage.
-        if getattr(engine_args, "pipeline_parallel_size", 1) != 1:
-            raise ValueError("Xavier V1 currently requires PP=1")
         if getattr(engine_args, "enable_lora", False):
             raise ValueError("Xavier V1 currently supports models without LoRA")
 
@@ -177,21 +208,42 @@ class XavierEngine:
         set_xavier_transport_backend(xavier_config, XAVIER_TRANSPORT_XAVIER)
 
         role = xavier_config.get("role")
+        pipeline_parallel = getattr(engine_args, "pipeline_parallel_size", 1) > 1
         tensor_parallel = getattr(engine_args, "tensor_parallel_size", 1) != 1
-        if tensor_parallel and (
-            role in {"prefill", "decode"}
-            or xavier_config.get("gpu_cache_bytes") == 0
-            or xavier_config.get("cpu_prefix_cache")
-            or xavier_config.get("shared_prefix")
-            or xavier_config.get("heterogeneous")
+        use_lmcache = xavier_config.get("cache_backend", {}).get("name") == "lmcache"
+        new_parallel_path = pipeline_parallel or (
+            tensor_parallel
+            and (
+                role in {"prefill", "decode"}
+                or xavier_config.get("gpu_cache_bytes") is not None
+                or xavier_config.get("cpu_prefix_cache")
+            )
+        )
+        if (pipeline_parallel or tensor_parallel) and (
+            (
+                new_parallel_path
+                and version.parse(VLLM_VERSION) < version.parse("0.34.0")
+            )
+            or (
+                xavier_config.get("shared_prefix")
+                and not xavier_config.get("parallel_contract")
+            )
+            or (
+                xavier_config.get("heterogeneous")
+                and not xavier_config.get("parallel_contract")
+            )
+            or any(
+                getattr(engine_args, name, 1) != 1
+                for name in (
+                    "data_parallel_size",
+                    "prefill_context_parallel_size",
+                    "decode_context_parallel_size",
+                )
+            )
         ):
-            # Snapshots are sharded by TP rank; a positive GPU budget only adds
-            # per-rank GPU copies of them. Handoff tickets and resident GPU
-            # prefixes still address a single worker's cache.
             raise ValueError(
-                "Xavier V1 supports TP>1 only for replicas sharing snapshots; "
-                "P/D roles, xavier_gpu_cache_bytes=0 and xavier_cache_bytes "
-                "require TP=1"
+                "Xavier TP/PP handoff requires vLLM >= 0.34.0 and DP=PCP=DCP=1; "
+                "canonical cross-engine adapters require a sharded contract"
             )
         if role == "prefill":
             kv_role = "kv_producer"
@@ -211,16 +263,28 @@ class XavierEngine:
 
         model_config = engine_args.create_model_config()
         recurrent = model_config.is_hybrid
-        if tensor_parallel and recurrent:
-            raise ValueError("Xavier V1 requires TP=1 for recurrent-hybrid models")
         if (
-            xavier_config.get("world_size") == 2
-            and role not in {"prefill", "decode"}
-            and xavier_config.get("gpu_cache_bytes") == 0
-            and not recurrent
+            not recurrent
+            and standalone_zero_budget(xavier_config)
+            and version.parse(VLLM_VERSION) < version.parse("0.34.0")
         ):
             raise ValueError(
-                "Single-replica Xavier resident prefixes require a recurrent-hybrid model"
+                "Xavier on an ordinary single replica requires vLLM >= 0.34.0"
+            )
+        if (
+            recurrent
+            and (tensor_parallel or pipeline_parallel)
+            and not (
+                xavier_config.get("cpu_prefix_cache")
+                or xavier_config.get("gpu_cache_bytes") == 0
+                or (
+                    role in {"prefill", "decode"}
+                    and xavier_config.get("gpu_cache_bytes") is not None
+                )
+            )
+        ):
+            raise ValueError(
+                "Xavier recurrent TP/PP requires a prefix-cache or GPU P/D configuration"
             )
         gpu_prefix = (
             recurrent
@@ -234,6 +298,34 @@ class XavierEngine:
                 engine_args, model_config, xavier_config, gpu_prefix
             )
             return
+        world_size = xavier_config.get("world_size", 0)
+        if (
+            (tensor_parallel or pipeline_parallel)
+            and (
+                (use_lmcache and world_size >= 2)
+                or (tensor_parallel and world_size > 2)
+            )
+            and hasattr(engine_args, "max_num_inflight_kv_loads")
+            and engine_args.max_num_inflight_kv_loads is None
+        ):
+            # LMCache stages one read per store. Avoid reserving vLLM blocks
+            # for a burst of requests queued behind the same storage reader.
+            engine_args.max_num_inflight_kv_loads = (
+                1 if use_lmcache else _ASYNC_KV_QUEUE_ENABLED
+            )
+        if (
+            hasattr(engine_args, "max_num_inflight_kv_loads")
+            and engine_args.max_num_inflight_kv_loads is None
+            and not tensor_parallel
+            and not pipeline_parallel
+            and role not in {"prefill", "decode"}
+            and xavier_config.get("gpu_cache_bytes") is None
+            and not xavier_config.get("shared_prefix")
+            and not xavier_config.get("heterogeneous")
+        ):
+            # Ordinary CPU-snapshot replicas discover remote prefixes from the
+            # async KV queue instead of blocking the scheduler on the tracker.
+            engine_args.max_num_inflight_kv_loads = _ASYNC_KV_QUEUE_ENABLED
         if xavier_config.get("enforce_eager", recurrent) and not getattr(
             engine_args, "enforce_eager", False
         ):
@@ -352,6 +444,10 @@ class XavierEngine:
             raise RuntimeError("Xavier V1 requires vLLM >= 0.21.0")
         cls._xavier_config = xavier_config
         cls._patch_v1_engine_args(engine_args, xavier_config)
+        # Apply the explicit opt-out after Xavier's defaults. The scheduler
+        # accepts None for ordinary admission and requires positive limits.
+        if getattr(engine_args, "max_num_inflight_kv_loads", None) == 0:
+            engine_args.max_num_inflight_kv_loads = None
         # EngineCore calls back into the actor runtime. Forking the loaded model
         # process can inherit actor clients whose event-loop threads are gone.
         os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")

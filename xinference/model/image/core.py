@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import collections.abc
 import logging
+import os
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, Union, cast
 
@@ -23,6 +24,7 @@ from ...types import PeftModelConfig
 from ...utils import get_model_python_version
 from ..core import CacheableModelSpec, VirtualEnvSettings
 from ..utils import ModelInstanceInfoMixin
+from .utils import IDEOGRAM46_MODEL_NAME, OCRIA_MODEL_NAMES
 
 if TYPE_CHECKING:
     from .docanalyze.mineru25 import Mineru2_5Model
@@ -39,12 +41,11 @@ def get_image_model_descriptions():
     import copy
 
     from .minimax_h3 import MINIMAX_H3_IMAGE_NAME
-    from .utils import OCRIA_MODEL_NAMES
 
     descriptions = copy.deepcopy(IMAGE_MODEL_DESCRIPTIONS)
     # Workers can register again without reloading the catalog. Re-read the
     # cache state of each source-specific checkpoint at registration time.
-    for name in OCRIA_MODEL_NAMES:
+    for name in (*OCRIA_MODEL_NAMES, IDEOGRAM46_MODEL_NAME):
         if name in BUILTIN_IMAGE_MODELS:
             descriptions[name] = [
                 version
@@ -104,12 +105,19 @@ class ImageModelFamilyV2(CacheableModelSpec, ModelInstanceInfoMixin):
         }
         if self.lightning_model_loaded:
             description["lightning_inference_steps"] = self.lightning_inference_steps
+        if self.model_name == IDEOGRAM46_MODEL_NAME:
+            description.update(
+                model_format=getattr(self, "model_format", None),
+                quantization=getattr(self, "quantization", None),
+                model_id=self.model_id,
+                model_hub=self.model_hub,
+            )
         return description
 
     def to_version_info(self):
         from .cache_manager import ImageCacheManager
         from .minimax_h3 import parse_native_cache_version
-        from .utils import OCRIA_MODEL_NAMES, get_model_version
+        from .utils import get_model_version
 
         cache_manager = ImageCacheManager(self)
 
@@ -127,7 +135,7 @@ class ImageModelFamilyV2(CacheableModelSpec, ModelInstanceInfoMixin):
                     model_revision=self.model_revision,
                     model_format="diffusers",
                 )
-            elif self.model_name in OCRIA_MODEL_NAMES:
+            elif self.model_name in (*OCRIA_MODEL_NAMES, IDEOGRAM46_MODEL_NAME):
                 version_info.update(
                     model_hub=self.model_hub,
                     model_format=getattr(self, "model_format", None),
@@ -139,8 +147,6 @@ class ImageModelFamilyV2(CacheableModelSpec, ModelInstanceInfoMixin):
                     model_format=getattr(self, "model_format", None),
                     quantization=quantization,
                 )
-            else:
-                version_info["controlnet"] = "zoe-depth"
             return [version_info]
         else:
             res = []
@@ -603,9 +609,19 @@ def create_image_model_instance(
     model_default_config.update(kwargs)
     kwargs = model_default_config
 
+    preflight_batching = getattr(model_cls, "preflight_batching", None)
+    if callable(preflight_batching) and not skip_preflight:
+        preflight_batching(kwargs)
+
     preflight = getattr(model_cls, "preflight", None)
     if callable(preflight) and not skip_preflight:
-        preflight(**kwargs)
+        preflight(
+            **{
+                **kwargs,
+                "quantization": getattr(model_spec, "quantization", None),
+                "python_executable": python_executable,
+            }
+        )
     cache_manager = ImageCacheManager(model_spec)
     if not lightning_model_path and lightning_version:
         cache_manager.check_lightning(lightning_version)
@@ -613,12 +629,21 @@ def create_image_model_instance(
         cache_manager.check_gguf(gguf_quantization)
 
     controlnet = kwargs.get("controlnet")
-    # Handle controlnet
+    local_controlnets = None
+    if isinstance(controlnet, collections.abc.Mapping):
+        local_controlnets = controlnet
+        controlnet = list(local_controlnets)
+        if not controlnet:
+            kwargs.pop("controlnet")
+            controlnet = None
     if controlnet is not None:
         if isinstance(controlnet, str):
             controlnet = [controlnet]
         elif not isinstance(controlnet, collections.abc.Sequence):
-            raise ValueError("controlnet should be a str or a list of str.")
+            raise ValueError(
+                "controlnet should be a str, a list of str, or a mapping of names "
+                "to local paths."
+            )
         elif len(set(controlnet)) != len(controlnet):
             raise ValueError("controlnet should be a list of unique str.")
         elif not model_spec.controlnet:
@@ -629,8 +654,20 @@ def create_image_model_instance(
         for name in controlnet:
             for cn_model_spec in model_spec.controlnet:
                 if cn_model_spec.model_name == name:
-                    cn_cache_manager = ImageCacheManager(cn_model_spec)
-                    controlnet_model_path = cn_cache_manager.cache()
+                    if local_controlnets is None:
+                        cn_cache_manager = ImageCacheManager(cn_model_spec)
+                        controlnet_model_path = (
+                            cn_cache_manager.cache_for_controlnet_launch()
+                        )
+                    else:
+                        controlnet_model_path = local_controlnets[name]
+                        if not isinstance(
+                            controlnet_model_path, str
+                        ) or not os.path.isdir(controlnet_model_path):
+                            raise ValueError(
+                                f"Local ControlNet path for {name!r} must be an "
+                                f"existing directory: {controlnet_model_path!r}."
+                            )
                     controlnet_model_paths.append(controlnet_model_path)
                     break
             else:

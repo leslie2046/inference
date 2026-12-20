@@ -44,8 +44,10 @@ from typing import (
 
 import xoscar as xo
 
+from .... import inference_diagnostics
 from ....cache_isolation import cache_scope, redact_cache_salt, validate_cache_salt
 from ....constants import XINFERENCE_MAX_TOKENS, XINFERENCE_TRUST_REMOTE_CODE
+from ....core.replica_load import EngineLoad
 from ....fields import max_tokens_field
 from ....types import (
     ChatCompletion,
@@ -917,6 +919,7 @@ class _CachedTextVisionModel:
 
 
 class MLXModel(LLM, ChatModelMixin):
+    replica_autoscaling = "native"
     _cancel_async_request_on_abort = True
 
     def get_request_priority_capacity(
@@ -1039,6 +1042,23 @@ class MLXModel(LLM, ChatModelMixin):
         model_config.setdefault("enable_thinking", False)
         return model_config
 
+    def enable_engine_load_reporting(self) -> None:
+        if (self._n_worker or 1) != 1 or self._xavier_config is not None:
+            raise ValueError("MLX replica autoscaling requires ordinary replicas")
+
+    def get_engine_load(self) -> EngineLoad:
+        batch_model = self._batch_model
+        # MLX tracks live batch UIDs without a version-independent waiting
+        # split. Count them as owned work and let admission pressure drive scale-up.
+        active = 0
+        if batch_model is not None:
+            active = sum(
+                len(batch["active"]) for batch in batch_model._batch_generators.values()
+            )
+        return EngineLoad(
+            running=active + int(getattr(self, "_fallback_active", False))
+        )
+
     def _sanitize_generate_config(
         self,
         generate_config: Optional[MLXGenerateConfig],
@@ -1103,7 +1123,7 @@ class MLXModel(LLM, ChatModelMixin):
 
             checked = config
             if is_forced_tool_choice(config):
-                _, checked = prepare_forced_tools(messages, config)
+                _, checked, _ = prepare_forced_tools(messages, config)
             if checked.get("response_format"):
                 JSONLogitsProcessor(
                     self._tokenizer, json_schema(checked["response_format"])
@@ -1272,7 +1292,7 @@ class MLXModel(LLM, ChatModelMixin):
         _, controls = self._prepare_chat_controls(generate_config)
         config = copy.deepcopy(dict(controls))
         if is_forced_tool_choice(config):
-            messages, config = prepare_forced_tools(messages, config)
+            messages, config, _ = prepare_forced_tools(messages, config)
         return super().count_tokens(messages, config)
 
     def _set_explicit_cache_boundaries(
@@ -2280,6 +2300,7 @@ class MLXModel(LLM, ChatModelMixin):
 
         stream = generate_config.get("stream", False)
 
+        diagnostics = inference_diagnostics.current_chat.get()
         # If batch model is available (non-distributed inference), use continuous batching
         if (
             self._batch_model is not None
@@ -2332,6 +2353,8 @@ class MLXModel(LLM, ChatModelMixin):
                             last_chunk = chunk
                             yield chunk
 
+                    if diagnostics is not None and isinstance(last_chunk, dict):
+                        diagnostics.usage(last_chunk.get("usage"))
                     stream_options = generate_config.get("stream_options")
                     if (
                         isinstance(stream_options, dict)
@@ -2389,9 +2412,13 @@ class MLXModel(LLM, ChatModelMixin):
                 async with aclosing(
                     self._iterate_fallback(prompt, generate_config)
                 ) as chunks:
+                    last_usage = None
                     async for chunk, usage in chunks:
                         chunk["model"] = self.model_uid
+                        last_usage = usage
                         yield chunk
+                    if diagnostics is not None:
+                        diagnostics.usage(last_usage)
 
             return stream_generator()
         else:
@@ -2431,6 +2458,7 @@ class MLXModel(LLM, ChatModelMixin):
 
 
 class MLXChatModel(MLXModel, ChatModelMixin):
+    replica_autoscaling = "native"
     allow_batch: bool = True
 
     def _sanitize_generate_config(
@@ -2474,7 +2502,7 @@ class MLXChatModel(MLXModel, ChatModelMixin):
         )
         parallel, generate_config = self._prepare_chat_controls(generate_config)
         if is_forced_tool_choice(generate_config):
-            messages, config = prepare_forced_tools(
+            messages, config, validators = prepare_forced_tools(
                 messages, cast(Dict[str, Any], generate_config)
             )
             config["stream"] = False
@@ -2482,7 +2510,7 @@ class MLXChatModel(MLXModel, ChatModelMixin):
                 messages, cast(MLXGenerateConfig, config), request_id
             )
             assert isinstance(completion, dict)
-            result = convert_forced_completion(completion)
+            result = convert_forced_completion(completion, validators)
             if generate_config.get("stream"):
                 return stream_forced_completion(
                     result,
@@ -2630,6 +2658,7 @@ class MLXChatModel(MLXModel, ChatModelMixin):
 
 
 class MLXVisionModel(MLXModel, ChatModelMixin):
+    replica_autoscaling = "native"
     allow_batch: bool = False
     support_draft_model: bool = True
 
@@ -3457,7 +3486,7 @@ class MLXVisionModel(MLXModel, ChatModelMixin):
         _, controls = self._prepare_chat_controls(generate_config)
         generate_config = dict(controls)
         if is_forced_tool_choice(generate_config):
-            messages, generate_config = prepare_forced_tools(
+            messages, generate_config, _ = prepare_forced_tools(
                 messages, dict(generate_config)
             )
         inputs, _tools, _context, _config = self._prepare_chat_inputs(
@@ -3477,13 +3506,13 @@ class MLXVisionModel(MLXModel, ChatModelMixin):
         )
         parallel, generate_config = self._prepare_chat_controls(generate_config)
         if is_forced_tool_choice(generate_config):
-            messages, config = prepare_forced_tools(
+            messages, config, validators = prepare_forced_tools(
                 messages, cast(Dict[str, Any], generate_config)
             )
             config["stream"] = False
             completion = self.chat(messages, cast(MLXGenerateConfig, config))
             assert isinstance(completion, dict)
-            result = convert_forced_completion(completion)
+            result = convert_forced_completion(completion, validators)
             if generate_config.get("stream"):
                 return iter_forced_completion(
                     result,
