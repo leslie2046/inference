@@ -632,8 +632,36 @@ def test_runtime_and_mirror_share_the_same_constraints_file():
     assert "--runtime-constraints /build/requirements-runtime.txt" in mirror_dockerfile
 
 
+def test_cu124_runtime_constraints_match_default_gpu_for_non_cuda_packages():
+    downloader = _load_script("download_packages")
+    docker_dir = REPO_ROOT / "xinference/deploy/docker"
+    default_pins = downloader.load_runtime_constraints(
+        docker_dir / "requirements-runtime.txt"
+    )
+    cu124_pins = downloader.load_runtime_constraints(
+        docker_dir / "requirements_12.4" / "requirements-runtime.txt"
+    )
+    cuda_packages = {"torch", "torchaudio", "torchcodec", "torchvision"}
+    assert cu124_pins.keys() == default_pins.keys()
+    for name in default_pins.keys() - cuda_packages:
+        assert cu124_pins[name] == default_pins[name]
+
+
+def test_cu124_resolves_torch_dependencies_from_pypi():
+    dockerfile = (REPO_ROOT / "xinference/deploy/docker/Dockerfile.cu124").read_text(
+        encoding="utf-8"
+    )
+    download = dockerfile.index("pip download --no-deps")
+    install = dockerfile.index("pip install --constraint", download)
+    wheel_cleanup = dockerfile.index("rm -rf /tmp/torch-wheels", install)
+
+    assert '--index-url "$TORCH_INDEX"' in dockerfile[download:install]
+    assert '--index-url "$PIP_INDEX"' in dockerfile[install:wheel_cleanup]
+    assert "/tmp/torch-wheels/*.whl" in dockerfile[install:wheel_cleanup]
+
+
 def test_runtime_dockerfiles_keep_dependency_layers_source_independent():
-    for name in ("Dockerfile", "Dockerfile.cpu"):
+    for name in ("Dockerfile", "Dockerfile.cpu", "Dockerfile.cu124"):
         dockerfile = (REPO_ROOT / "xinference/deploy/docker" / name).read_text(
             encoding="utf-8"
         )

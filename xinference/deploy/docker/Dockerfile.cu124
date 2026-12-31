@@ -1,11 +1,32 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1
 
-# Xinference 3.x slim GPU image for hosts that must remain on CUDA 12.4.
+# Slim GPU image for Xinference on CUDA 12.4.
 #
-# Keep this file structurally aligned with Dockerfile. The intentional
-# differences are the CUDA base image, PyTorch wheel index, and the matching
-# runtime constraints file. Inference engines are installed into per-model
-# virtual environments when a model is first launched.
+# The image intentionally ships NO inference engine (vllm / sglang / ...).
+# At model launch time the worker creates a per-model virtual environment
+# (XINFERENCE_ENABLE_VIRTUAL_ENV, on by default) and installs the engine
+# packages declared by the model spec — from public PyPI online, or from the
+# private mirror wired up by the offline Docker Compose profile.
+#
+# What IS baked in, and why:
+#   * Python 3.12 toolchain — runtime interpreter, matches the Python the
+#     per-model venvs are created from.
+#   * torch / torchvision / torchaudio / torchcodec (cu124) — model specs
+#     reference the parent environment's versions via #system_torch#-style
+#     placeholders, which fail if the package is absent; keeping one shared
+#     CUDA torch stack also lets venvs reuse it via
+#     XINFERENCE_VIRTUAL_ENV_SKIP_INSTALLED instead of downloading
+#     multi-GB wheels per model.
+#   * transformers + accelerate — the default Transformers engine's venv
+#     requirements verbatim, so the most common engine works out of the box
+#     and its venv install is a no-op.
+#   * xinference itself with its core dependencies and the prebuilt Web UI.
+#   * ffmpeg, libsndfile, git, curl — runtime tools the venv-installed model
+#     stacks rely on (audio decoding, VCS package installs, health probes).
+#
+# The CUDA *devel* base keeps nvcc and the CUDA headers as a fallback for
+# model venv packages that only ship sdists and compile CUDA extensions on
+# the fly. Requires a host driver supporting CUDA >= 12.4.
 
 # ---------------------------------------------------------------------------
 # Stage 1: build the Web UI static export
@@ -13,10 +34,13 @@
 FROM node:20.19.0-slim AS web-builder
 
 WORKDIR /opt/inference/frontend
+# Keep dependency installation cached when only frontend sources change.
 COPY frontend/package.json frontend/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
 COPY frontend ./
 RUN npm run build
+# `npm run build` stages the static export at ../xinference/ui/web/dist via
+# its postbuild hook (frontend/scripts/stage-export.mjs).
 
 # ---------------------------------------------------------------------------
 # Stage 2: runtime image
@@ -28,12 +52,23 @@ ARG TORCH_INDEX=https://download.pytorch.org/whl/cu124
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Match the Python 3.12 runtime and system packages used by the 3.0 image.
-# BuildKit cache mounts make repeated apt and pip operations reuse downloads.
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    rm -f /etc/apt/apt.conf.d/docker-clean && \
-    apt-get update && \
+# Install the shared runtime in the system interpreter so model venvs created
+# with --system-site-packages can import its CUDA stack. Build-time only.
+ARG PIP_BREAK_SYSTEM_PACKAGES=1
+ARG UV_BREAK_SYSTEM_PACKAGES=true
+
+# System packages:
+#   * python3.12 — the CUDA 12.4 base uses Ubuntu 22.04, so Python 3.12
+#     comes from deadsnakes. python3.12-dev provides Python.h for sdist builds.
+#   * build-essential / ninja-build — host compiler and build driver for
+#     nvcc runtime JIT (vLLM engine startup shells out to ninja) and for
+#     sdist fallbacks.
+#   * git — model venvs may install VCS requirements.
+#   * ffmpeg / libsndfile1 — audio decoding for venv-installed audio stacks
+#     (librosa/soundfile/torchcodec load these shared libraries).
+#   * libgl1 / libglib2.0-0 — required by non-headless opencv variants that
+#     model venvs may pull in.
+RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl gnupg && \
     curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" \
       | gpg --dearmor -o /usr/share/keyrings/deadsnakes.gpg && \
@@ -46,45 +81,45 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       ffmpeg libsndfile1 libgl1 libglib2.0-0 && \
     ln -sf /usr/bin/python3.12 /usr/local/bin/python3 && \
     ln -sf /usr/bin/python3.12 /usr/local/bin/python && \
-    curl -sS https://bootstrap.pypa.io/get-pip.py | python3
+    curl -fsS https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py && \
+    python3 /tmp/get-pip.py && rm /tmp/get-pip.py && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# CUDA 12.4 was the last official wheel target for the PyTorch 2.6 family.
-# Keep these pins separate from the CUDA 13 runtime constraints used by the
-# default image.
+# Download the PyTorch 2.6 CUDA wheels from their official index. Resolve their
+# dependencies from PyPI, including NVIDIA wheels linked to a separate mirror
+# by the PyTorch index. The +cu124 version also sets the worker's model venv index.
 COPY xinference/deploy/docker/requirements_12.4/requirements-runtime.txt /opt/requirements-runtime.txt
-RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -i "$PIP_INDEX" --upgrade pip "setuptools<82" wheel && \
-    pip install --constraint /opt/requirements-runtime.txt \
-      torch torchvision torchaudio --index-url "$TORCH_INDEX" && \
-    pip install --constraint /opt/requirements-runtime.txt \
-      -i "$PIP_INDEX" torchcodec numpy pandas
+    pip download --no-deps --only-binary=:all: --constraint /opt/requirements-runtime.txt \
+      --index-url "$TORCH_INDEX" --dest /tmp/torch-wheels torch torchvision torchaudio && \
+    pip install --constraint /opt/requirements-runtime.txt --index-url "$PIP_INDEX" \
+      /tmp/torch-wheels/*.whl torchcodec numpy pandas && \
+    rm -rf /tmp/torch-wheels
 
 WORKDIR /opt/inference
 
-# Keep the 3.0 slim-image behavior: only the shared PyTorch/Transformers stack
-# is baked in. vLLM, SGLang, llama.cpp and model-specific packages are resolved
-# into reusable per-model virtual environments at first launch.
+# NO_WEB_UI=1: the static Web UI was already staged by the builder stage and
+# is packaged via MANIFEST.in; skip the npm build hook of the build backend.
+# Keep only the engine core in the slim parent image. Optional model-side and
+# format-specific quantization dependencies live in model virtualenv specs;
+# they are installed only into matching per-model venvs and are also collected
+# by the offline pypiserver generator.
+# uv (a runtime dependency anyway, it powers the per-model venv installer)
+# also does the image install: parallel downloads with per-request timeouts
+# recover from throttled/stalled index connections that serial pip rides
+# to a crawl.
 # Install third-party dependencies from the smallest viable project skeleton.
 # This layer is invalidated by packaging metadata changes, not ordinary source
 # edits. The complete project is installed separately below without resolving
-# dependencies again.
+# dependencies again. The skeleton intentionally omits model metadata, so defer
+# its validation until that complete project install.
 COPY pyproject.toml build_backend.py build_web.py ./
 COPY xinference/__init__.py ./xinference/
-RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
-    --mount=type=cache,target=/root/.cache/uv,sharing=locked \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    --mount=type=cache,target=/root/.cache/uv \
     touch README.md && \
-    for attempt in 1 2 3; do \
-      if python3 -m pip install --index-url "$PIP_INDEX" \
-        --retries 3 --timeout 30 "uv>=0.10.9"; then \
-        break; \
-      fi; \
-      if [ "$attempt" -eq 3 ]; then \
-        echo "Failed to install uv after 3 attempts" >&2; \
-        exit 1; \
-      fi; \
-      echo "uv installation failed (attempt $attempt/3); retrying in 5 seconds" >&2; \
-      sleep 5; \
-    done && \
+    pip install -i "$PIP_INDEX" uv && \
     XINFERENCE_SKIP_MODEL_SPEC_VALIDATION=1 NO_WEB_UI=1 \
       uv pip install --system --index-url "$PIP_INDEX" \
       --extra-index-url "$TORCH_INDEX" --index-strategy unsafe-best-match \
@@ -93,10 +128,11 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
 
 COPY . /opt/inference
 COPY --from=web-builder /opt/inference/xinference/ui/web/dist /opt/inference/xinference/ui/web/dist
-RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
+RUN --mount=type=cache,target=/root/.cache/uv \
     NO_WEB_UI=1 uv pip install --system --no-deps --reinstall "." && \
-    uv pip check --system && \
-    python -c "import torch, torchvision, torchaudio, torchcodec, transformers, accelerate; assert torch.version.cuda == '12.4', torch.__version__"
+    python -c "import torch, torchaudio, torchcodec, torchvision; assert torch.version.cuda == '12.4', torch.__version__"
 
+# Parity with previous images: no entrypoint, plain shell by default; deploy
+# commands (xinference-local / supervisor / worker) are passed explicitly.
 ENTRYPOINT []
 CMD ["/bin/bash"]

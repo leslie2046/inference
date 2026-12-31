@@ -2,6 +2,7 @@
 #
 # CUDA 12.4 wheels stop at the PyTorch 2.6 family. Model engines that require
 # a newer PyTorch/CUDA combination must use the default CUDA 13 image.
+# Keep the non-CUDA pins in sync with ../requirements-runtime.txt.
 torch==2.6.0+cu124
 torchvision==0.21.0+cu124
 torchaudio==2.6.0+cu124
